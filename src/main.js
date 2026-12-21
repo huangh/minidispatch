@@ -253,8 +253,21 @@
   let drag = null; // { x0, y0, moved, add }
   const canvas = $('map');
 
-  function hitTrain(p) {
-    return renderer.hits.trains.find((h) => Math.abs(p.x - h.x) <= h.w / 2 && Math.abs(p.y - h.y) <= h.h / 2);
+  /**
+   * Nearest train to a tap. Fingers are blunt, so on touch screens the hit
+   * area grows (in map units, which shrink with the screen) and we pick the
+   * closest train rather than the first one found.
+   */
+  function hitTrain(p, touch) {
+    const pad = touch ? 1.6 : 1;
+    let best = null, bestD = Infinity;
+    for (const h of renderer.hits.trains) {
+      const dx = Math.abs(p.x - h.x), dy = Math.abs(p.y - h.y);
+      if (dx > (h.w / 2) * pad || dy > (h.h / 2) * pad) continue;
+      const d = dx + dy * 1.5;
+      if (d < bestD) { bestD = d; best = h; }
+    }
+    return best;
   }
   function hitStation(p) {
     // The ring itself, or the station's name, dots and labels column.
@@ -266,7 +279,7 @@
     if (!ui.sim) return;
     canvas.setPointerCapture(e.pointerId);
     const p = renderer.toMap(e);
-    drag = { x0: p.x, y0: p.y, moved: false, add: e.shiftKey || e.metaKey || e.ctrlKey };
+    drag = { x0: p.x, y0: p.y, moved: false, add: e.shiftKey || e.metaKey || e.ctrlKey, touch: e.pointerType !== 'mouse' };
   });
 
   canvas.addEventListener('pointermove', (e) => {
@@ -293,15 +306,19 @@
       }
       buildCommandBar();
     } else {
-      onTap(p);
+      onTap(p, drag.touch);
     }
     ui.box = null;
     drag = null;
   });
 
+  // The browser took the gesture over (e.g. the map scrolled sideways on a
+  // phone): forget the drag.
+  canvas.addEventListener('pointercancel', () => { ui.box = null; drag = null; });
+
   /** A tap (not a drag) on the map. */
-  function onTap(p) {
-    const tr = hitTrain(p);
+  function onTap(p, touch) {
+    const tr = hitTrain(p, touch);
     if (tr) {
       // Tapping toggles a train in or out of the selection.
       ui.selected.has(tr.id) ? ui.selected.delete(tr.id) : ui.selected.add(tr.id);
@@ -379,9 +396,20 @@
   $('menu').onclick = showMenu;
   $('toMenu').onclick = showMenu;
 
-  /** Save the full run (config, riders, events) as a JSON file. */
-  function download() {
+  /**
+   * Save the full run (config, riders, events) as a JSON file. Inside an
+   * embedded frame (e.g. a hosted page) downloads are usually blocked, so
+   * there we copy the JSON to the clipboard instead.
+   */
+  function download(e) {
     if (!ui.sim) return;
+    if (window.top !== window) {
+      const btn = e.currentTarget, label = btn.textContent;
+      navigator.clipboard.writeText(JSON.stringify(ui.sim.exportData()))
+        .then(() => (btn.textContent = 'Copied run log'), () => (btn.textContent = 'Copy failed'))
+        .finally(() => setTimeout(() => (btn.textContent = label), 2000));
+      return;
+    }
     const blob = new Blob([JSON.stringify(ui.sim.exportData())], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -396,6 +424,7 @@
   // Boot: draw a paused preview of level 1 behind the start screen.
   // ===================================================================
   buildLevelList();
+  if (window.top !== window) { $('download').textContent = 'Copy run log (JSON)'; $('download2').textContent = 'Copy run log'; }
   ui.sim = new Sim(CONFIG, LEVELS[0], {});
   buildCommandBar();
   $('start').classList.add('show');
