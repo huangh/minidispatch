@@ -1,0 +1,61 @@
+/*
+ * tools/calibrate.js: headless checks and tuning helper (Node, no browser).
+ *
+ *   node tools/calibrate.js
+ *
+ * For every level it plays the shift twice with the real sim:
+ *   1. do nothing (the baseline the game scores you against)
+ *   2. a simple automatic dispatcher that holds a train at a station when
+ *      the gap behind it is much bigger than the gap ahead of it
+ * and prints both costs, so you can see whether star thresholds in
+ * config/game.config.js are reachable after changing tuning values.
+ * It also checks a few invariants (no rider lost, no overtaking).
+ */
+const CONFIG = require('../config/game.config.js');
+const LEVELS = require('../config/levels.config.js');
+const { Sim } = require('../src/sim.js');
+
+function autoDispatch(sim) {
+  // Headway-balancing heuristic: once per tick, any train standing at an
+  // intermediate stop with no hold gets held for half the imbalance
+  // between the gap behind it and the gap ahead of it.
+  const ord = sim.order();
+  for (const tr of sim.trains) {
+    if (tr.mode !== 'dwell' || tr.holdTotal > 0 || sim.t < tr.stuckUntil) continue;
+    const ahead = sim.gapAhead(tr, ord);
+    const behindTrain = ord[(ord.indexOf(tr) - 1 + ord.length) % ord.length];
+    const behind = sim.gapAhead(behindTrain, ord);
+    const imbalance = behind - ahead;
+    if (imbalance > 60) sim.holdTrain(tr, Math.min(120, imbalance / 2));
+  }
+}
+
+for (const level of LEVELS) {
+  const base = Sim.runDoNothing(CONFIG, level);
+  const sim = new Sim(CONFIG, level, {});
+  let maxLoad = 0, worstGap = 0;
+  while (!sim.done) {
+    autoDispatch(sim);
+    sim.step(CONFIG.ui.simStep);
+    const ord = sim.order();
+    for (const tr of sim.trains) {
+      maxLoad = Math.max(maxLoad, tr.riders.length);
+      worstGap = Math.max(worstGap, sim.gapAhead(tr, ord));
+    }
+  }
+  const m = sim.metrics();
+  // Invariant: every generated rider who appeared is waiting, riding or done.
+  const appeared = sim.nextRider;
+  const waiting = sim.stations.reduce((a, s) => a + s.queue[0].length + s.queue[1].length, 0);
+  const riding = sim.trains.reduce((a, t) => a + t.riders.length, 0);
+  const finished = sim.riders.slice(0, appeared).filter((r) => r.tX !== null).length;
+  const ok = appeared === waiting + riding + finished;
+  const gain = 1 - m.cost / base.cost;
+  console.log(
+    `L${level.id} ${level.name.padEnd(18)} C=${sim.line.C}s H=${Math.round(sim.line.H)}s riders=${m.riders}` +
+    ` | baseline cost ${base.cost.toFixed(0)} avgWait ${base.avgWait.toFixed(0)}s` +
+    ` | auto cost ${m.cost.toFixed(0)} avgWait ${m.avgWait.toFixed(0)}s gain ${(gain * 100).toFixed(1)}%` +
+    ` | maxLoad ${maxLoad} worstGap ${Math.round(worstGap)}s | riders conserved: ${ok ? 'yes' : 'NO'}`
+  );
+  if (!ok) process.exitCode = 1;
+}

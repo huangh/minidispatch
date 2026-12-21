@@ -1,0 +1,62 @@
+/*
+ * levels.config.js — the scenarios you can play.
+ *
+ * A level is a seed plus a list of scripted events. The seed decides the
+ * station names, spacing, which stations are busy and where cameras go.
+ * Events are what goes wrong during the shift.
+ *
+ * Event types (implemented in src/sim.js, see Sim.startEvent):
+ *   breakdown — a train stops wherever it is for `duration` seconds.
+ *               The cause shows as "?" until `revealAfter` seconds pass,
+ *               then the radio reports `cause` and an estimate that is off
+ *               by up to `estimateError` (fraction).
+ *               `train` is the train number (1-based).
+ *   surge     — `extraRate` extra riders per second appear at `station`
+ *               (index from 0 at the west end, or 'busy' for a busy one)
+ *               for `duration` seconds. Not announced: you have to notice.
+ *
+ * `at` is game seconds after the shift starts (0 = 07:30).
+ * Add a level by copying one of these blocks.
+ */
+(function (root) {
+  const MD = (root.MD = root.MD || {});
+
+  MD.LEVELS = [
+    {
+      id: 1,
+      name: 'Morning wobble',
+      seed: 11,
+      blurb: 'A train stops mid-line. Keep the gaps even.',
+      events: [
+        { type: 'breakdown', at: 8 * 60, train: 2, duration: 5 * 60, revealAfter: 75,
+          cause: 'Door fault', estimateError: 0.3 },
+      ],
+    },
+    {
+      id: 2,
+      name: 'Crowd and a stall',
+      seed: 27,
+      blurb: 'A crowd builds somewhere, then a train stalls.',
+      events: [
+        { type: 'surge', at: 6 * 60, station: 'busy', extraRate: 0.25, duration: 8 * 60 },
+        { type: 'breakdown', at: 18 * 60, train: 4, duration: 6 * 60, revealAfter: 90,
+          cause: 'Sick passenger', estimateError: 0.5 },
+      ],
+    },
+    {
+      id: 3,
+      name: 'Long day',
+      seed: 53,
+      blurb: 'Two incidents, uneven spacing.',
+      events: [
+        { type: 'breakdown', at: 5 * 60, train: 4, duration: 4 * 60, revealAfter: 60,
+          cause: 'Signal fault', estimateError: 0.4 },
+        { type: 'surge', at: 15 * 60, station: 'busy', extraRate: 0.3, duration: 6 * 60 },
+        { type: 'breakdown', at: 27 * 60, train: 3, duration: 7 * 60, revealAfter: 120,
+          cause: 'Brake check', estimateError: 0.5 },
+      ],
+    },
+  ];
+
+  if (typeof module !== 'undefined') module.exports = MD.LEVELS;
+})(typeof window !== 'undefined' ? window : globalThis);
