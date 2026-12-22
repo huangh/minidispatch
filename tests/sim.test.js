@@ -52,7 +52,7 @@ for (const level of LEVELS) {
 test('every rider who appeared is waiting, riding or done (exact counts)', () => {
   const sim = runToEnd(new Sim(CONFIG, LEVELS[1], {}));
   const appeared = sim.riders.slice(0, sim.nextRider);
-  const waiting = sim.stations.reduce((a, s) => a + s.queue[0].length + s.queue[1].length, 0);
+  const waiting = sim.stations.reduce((a, s) => a + s.queue[0].length + s.queue[1].length, 0) + sim.trains.reduce((a, t) => a + t.walkOn.length, 0);
   const riding = sim.trains.reduce((a, t) => a + t.riders.length, 0);
   const done = appeared.filter((r) => r.tX !== null).length;
   assert.equal(waiting + riding + done, appeared.length);
@@ -236,4 +236,90 @@ test('config overrides keep the dwell formula working', () => {
   const merged = deepMerge(CONFIG, { dwell: { boardBase: 2 } });
   assert.equal(merged.dwell.riderSeconds('board', { load: 0, capacity: 80, waiting: 0 }), 2);
   assert.equal(CONFIG.dwell.boardBase, 0.6);
+});
+
+// ---------------------------------------------------------------------
+// Express, walk-on riders, signals, command scope (playtest round 2)
+// ---------------------------------------------------------------------
+
+test('express: the train runs through the next N stations, then stops normally', () => {
+  const sim = new Sim(CONFIG, LEVELS[1], {});
+  let tr;
+  // a train running eastbound with at least 3 stations before the terminal
+  while (!(tr = sim.active().find((t) => t.mode === 'run' && t.s < sim.line.SEG - 3 && t.stuckUntil < sim.t))) sim.step(DT);
+  const first = Math.floor(tr.s) + 1;
+  const cmd = CONFIG.commands.find((c) => c.type === 'express');
+  sim.applyCommand(cmd, [tr.id], 2);
+  assert.equal(tr.skipLeft, 2);
+  const onBoardFor = (k) => tr.riders.filter((r) => r.d === k).length;
+  const wantCarried = onBoardFor(first) + onBoardFor(first + 1);
+  const logStart = sim.log.length;
+  while (!(tr.mode === 'dwell' || tr.mode === 'layover')) sim.step(DT);
+  const events = sim.log.slice(logStart).filter((e) => e.train === tr.id);
+  const skips = events.filter((e) => e.type === 'skip').map((e) => e.station);
+  assert.deepEqual(skips, [first, first + 1], 'ran through exactly the next two stations');
+  assert.equal(sim.stationOf(tr.stopP), first + 2, 'stopped at the station after');
+  assert.equal(events.filter((e) => e.type === 'skip').reduce((a, e) => a + e.carriedPast, 0), wantCarried);
+  // carried-past riders get off here and are charged the penalty
+  while (tr.mode === 'dwell') sim.step(DT);
+  const carried = sim.riders.filter((r) => r.carriedPast === first || r.carriedPast === first + 1);
+  assert.equal(carried.length, wantCarried);
+  for (const r of carried) { assert.notEqual(r.tX, null); assert.equal(r.penalty, CONFIG.express.carriedPastPenalty); }
+  assert.deepEqual(sim.validate(), []);
+});
+
+test('express never runs through a terminal', () => {
+  const sim = new Sim(CONFIG, LEVELS[1], {});
+  let tr;
+  while (!(tr = sim.active().find((t) => t.mode === 'run' && Math.floor(t.s) === sim.line.SEG - 2))) sim.step(DT);
+  sim.expressTrain(tr, 4);
+  assert.equal(tr.skipLeft, 1, 'only one station left before the terminal');
+  while (tr.mode === 'run') sim.step(DT);
+  assert.equal(tr.mode, 'layover', 'it stopped at the terminal');
+});
+
+test('riders who arrive while a train stands at the platform never show up on the platform', () => {
+  const sim = new Sim(CONFIG, LEVELS[2], {});
+  let walked = 0;
+  runToEnd(sim, (s) => {
+    for (const st of s.stations) {
+      st.standing.forEach((tr, dir) => {
+        if (!tr) return;
+        // nobody who arrived after the doors opened is in the platform queue
+        for (const r of st.queue[dir]) assert.ok(r.tA <= tr.arrivedAt + DT + 1e-9 || tr.riders.length >= CONFIG.trains.capacity,
+          `rider ${r.id} arrived at ${r.tA} while train ${tr.id} stood at ${st.name} since ${tr.arrivedAt}`);
+        walked += tr.walkOn.length;
+      });
+    }
+  });
+  assert.ok(walked > 0, 'some riders walked straight to a standing train');
+  assert.deepEqual(sim.problems, []);
+});
+
+test('commands touch only the trains they are given', () => {
+  const sim = new Sim(CONFIG, LEVELS[1], {});
+  const snap = () => sim.trains.map((t) => [t.pendingHold, t.holdTotal, t.skipLeft, t.depAt]);
+  for (const cmd of CONFIG.commands) {
+    const before = snap();
+    const target = sim.active()[2];
+    sim.applyCommand(cmd, [target.id], cmd.type === 'express' ? 2 : 45);
+    const after = snap();
+    sim.trains.forEach((t, i) => {
+      if (t !== target) assert.deepEqual(after[i], before[i], `${cmd.id} changed train ${t.id}, only train ${target.id} was selected`);
+    });
+    sim.releaseTrain(target);
+  }
+});
+
+test('a train stopped behind the one ahead is flagged as waiting at a signal', () => {
+  const sim = new Sim(CONFIG, LEVELS[1], {});
+  let seen = false;
+  runToEnd(sim, (s) => {
+    for (const tr of s.active()) if (tr.atSignal) {
+      seen = true;
+      const lead = s.leader(tr);
+      assert.ok(tr.mode === 'run' && s.gapDist(tr, lead) <= CONFIG.trains.minGapSeconds + DT + 1e-6, 'signal stop only when close to the train ahead');
+    }
+  });
+  assert.ok(seen, 'the breakdown level should make at least one train wait at a signal');
 });

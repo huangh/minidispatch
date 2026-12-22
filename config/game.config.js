@@ -120,15 +120,27 @@
     //             spread 'same'    every selected train gets `amount`
     //             spread 'cascade' the lead train in each direction gets
     //                              `amount`, the next 2x, the next 3x...
-    //   release : cancel pending and running holds.
-    // `key` is the keyboard shortcut.
+    //   release : cancel holds and express orders.
+    //   express : run through the next N intermediate stations without
+    //             stopping (N from skipStops). Riders for those stations
+    //             ride on to the next stop and pay express.carriedPastPenalty.
+    // `key` is the keyboard shortcut; `hint` is the tooltip.
     // ------------------------------------------------------------------
     commands: [
-      { id: 'hold-same', label: 'Hold', type: 'hold', spread: 'same', key: 'h' },
-      { id: 'hold-cascade', label: 'Cascade hold', type: 'hold', spread: 'cascade', key: 'c' },
-      { id: 'release', label: 'Release', type: 'release', key: 'r' },
+      { id: 'hold-same', label: 'Hold', type: 'hold', spread: 'same', key: 'h',
+        hint: 'Keep each selected train at its station this much longer (at its next station if it is moving). Use it to let the train behind catch up less, or the gap ahead grow.' },
+      { id: 'hold-cascade', label: 'Cascade hold', type: 'hold', spread: 'cascade', key: 'c',
+        hint: 'Hold several trains by growing amounts: the front one 1x, the next 2x, then 3x. Spreads a bunch out evenly.' },
+      { id: 'express', label: 'Express', type: 'express', key: 'e',
+        hint: 'Run through the next stations without stopping to make up time. Riders for those stations ride on and lose time getting back.' },
+      { id: 'release', label: 'Release', type: 'release', key: 'r',
+        hint: 'Cancel holds and express orders on the selected trains.' },
     ],
     holdAmount: { start: 30, step: 15, min: 15, max: 240 },
+    skipStops: { start: 1, min: 1, max: 4 },  // stations an express runs through
+    express: {
+      carriedPastPenalty: 180, // seconds added to a rider's trip when an express carries them past their stop
+    },
 
     // ------------------------------------------------------------------
     // Hard mode: crowding is hidden. Click a station to ask staff, who

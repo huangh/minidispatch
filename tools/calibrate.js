@@ -49,7 +49,7 @@ for (const level of LEVELS) {
   const m = sim.metrics();
   // Invariant: every generated rider who appeared is waiting, riding or done.
   const appeared = sim.nextRider;
-  const waiting = sim.stations.reduce((a, s) => a + s.queue[0].length + s.queue[1].length, 0);
+  const waiting = sim.stations.reduce((a, s) => a + s.queue[0].length + s.queue[1].length, 0) + sim.trains.reduce((a, t) => a + t.walkOn.length, 0);
   const problems = sim.validate().length + sim.problems.length;
   const riding = sim.trains.reduce((a, t) => a + t.riders.length, 0);
   const finished = sim.riders.slice(0, appeared).filter((r) => r.tX !== null).length;

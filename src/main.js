@@ -28,6 +28,7 @@
     selected: new Set(),    // selected train ids
     focus: null,            // { type: 'train'|'station', id } shown in the info panel
     amount: CONFIG.holdAmount.start,
+    skip: CONFIG.skipStops.start, // stations an express runs through
     previewCmd: null,       // command whose per-train amounts are previewed on the map
     box: null,              // drag-select rectangle in map units
     radioSeen: 0,           // how many radio messages are already on screen
@@ -199,6 +200,7 @@
         'On board <b>' + tr.riders.length + '</b> of ' + sim.cfg.trains.capacity + '. ' +
         (Math.abs(late) < 15 ? 'On time.' : late > 0 ? '<b>' + fmt(late) + '</b> late.' : fmt(-late) + ' early.') +
         (tr.mode !== 'run' ? '<br>This stop so far: ' + tr.stopAlight + ' off, ' + tr.stopBoard + ' on' + (tr.toAlight.length ? ', ' + tr.toAlight.length + ' still getting off' : '') + '.' : '') + '</p>' +
+        '<ul class="why">' + explainTrain(sim, tr).map((x) => '<li>' + x + '</li>').join('') + '</ul>' +
         dwellRows(tr.dwellHist, false);
     } else {
       const st = sim.stations[ui.focus.id];
@@ -212,42 +214,85 @@
     }
   }
 
+  /**
+   * What the marks on a train mean right now, in plain words. Shown in the
+   * info panel (tap a train) and as a tooltip when a mouse points at it.
+   */
+  function explainTrain(sim, tr) {
+    const out = [], c = sim.cfg, late = sim.lateness(tr);
+    const ahead = sim.order().length > 1 ? sim.leader(tr) : null;
+    out.push('The number in the white disc is the train; the big number is riders on board. The white bar along the bottom shows how full it is (' + tr.riders.length + ' of ' + c.trains.capacity + ').');
+    if (sim.t < tr.stuckUntil) out.push(tr.incident && tr.incident.revealed ? 'Grey and pulsing: broken down (' + tr.incident.cause.toLowerCase() + '). The red tag is the driver\'s estimate.' : 'Grey with a "?": stopped, cause not known yet. The radio will report it.');
+    if (Math.abs(late) >= c.ui.lateWarn && sim.t >= tr.stuckUntil) out.push('Amber outline: ' + fmt(Math.abs(late)) + (late > 0 ? ' late' : ' early') + ' against the timetable. The dashed box on the line is where it should be now.');
+    if (tr.pendingHold > 0) out.push('Blue "hold" tag: will wait ' + fmt(tr.pendingHold) + ' extra at its next station.');
+    if (tr.mode !== 'run' && tr.holdTotal > 0) out.push('Blue ring and "held" tag: kept at the platform by your hold; the ring empties as it runs out.');
+    if (tr.skipLeft > 0) out.push('Purple "express" tag: will run through the next ' + tr.skipLeft + ' station' + (tr.skipLeft === 1 ? '' : 's') + ' without stopping.');
+    if (tr.mode === 'run' && tr.atSignal) out.push('Red "signal" tag: stopped on the track because train ' + (ahead ? ahead.id : '?') + ' ahead is too close. It moves again when that train does.');
+    if (tr.mode === 'dwell' && !tr.holdTotal) out.push('Grey tag: how long the doors have been open. Every rider getting on or off adds time, more on a full train or a packed platform.');
+    if (tr.mode === 'layover') out.push('"dep" tag: time until it leaves the terminal on its next scheduled trip.');
+    if (ui.selected.has(tr.id)) out.push('Blue dashed outline: selected. Orders go to selected trains only.');
+    return out;
+  }
+
   // ===================================================================
   // Command bar
   // ===================================================================
 
-  /** Rebuild the command bar from CONFIG.commands for the current selection. */
+  /**
+   * Rebuild the command bar from CONFIG.commands for the current selection.
+   * Layout:  [Train 3 ×] [Train 5 ×]
+   *          Hold  [−] 0:30 [+]  [Hold] [Cascade hold]
+   *          Express [−] 1 stop [+]  [Express]
+   *          [Release] [Clear]
+   * Each command button carries its config `hint` as a tooltip, and the
+   * same hint is shown under the bar while you press or hover a button.
+   */
   function buildCommandBar() {
     const bar = $('cmd');
+    const touch = document.documentElement.classList.contains('touch');
     if (!ui.selected.size) {
       bar.classList.remove('active');
-      const touch = document.documentElement.classList.contains('touch');
-      bar.innerHTML = '<span class="hint">Tap trains to select them (tap again to drop one), or ' +
-        (touch ? 'press Box select and drag over several.' : 'drag a box around several.') + '</span>';
+      bar.innerHTML = '<span class="hint">Tap a train to select it. ' +
+        (touch ? 'To select several, press Box select and drag over them.' : 'Shift-click to add more, or drag a box around several.') + '</span>';
       return;
     }
     const ids = [...ui.selected].sort((a, b) => a - b);
+    const btn = (c) => '<button class="go" data-cmd="' + c.id + '" title="' + esc(c.hint || '') + '">' + c.label + '<kbd>' + c.key + '</kbd></button>';
+    const of = (type) => CONFIG.commands.filter((c) => c.type === type);
+    const stops = (n) => n + ' stop' + (n === 1 ? '' : 's');
     bar.classList.add('active');
     bar.innerHTML =
-      '<span>Train' + (ids.length > 1 ? 's ' : ' ') + '<b class="who">' + ids.join(', ') + '</b></span>' +
-      '<button data-amt="-1" aria-label="Shorter">−</button><span id="amt">' + fmt(ui.amount) + '</span><button data-amt="1" aria-label="Longer">+</button>' +
-      CONFIG.commands.map((c) => '<button class="go" data-cmd="' + c.id + '">' + c.label + '<kbd>' + c.key + '</kbd></button>').join('') +
-      '<button data-clear="1">Clear <kbd>esc</kbd></button>';
+      '<div class="row">' + ids.map((id) => '<button class="chip sel" data-drop="' + id + '" title="Remove from selection">Train ' + id + ' ×</button>').join('') +
+      '<span class="muted">' + (ids.length === 1 ? 'Only this train gets the order.' : 'Only these ' + ids.length + ' trains get the order.') + '</span></div>' +
+      (of('hold').length ? '<div class="row"><span class="lbl">Hold for</span><button data-amt="-1" aria-label="Shorter">−</button><span id="amt">' + fmt(ui.amount) +
+        '</span><button data-amt="1" aria-label="Longer">+</button>' + of('hold').map(btn).join('') + '</div>' : '') +
+      (of('express').length ? '<div class="row"><span class="lbl">Skip</span><button data-skip="-1" aria-label="Fewer stops">−</button><span id="skip">' + stops(ui.skip) +
+        '</span><button data-skip="1" aria-label="More stops">+</button>' + of('express').map(btn).join('') + '</div>' : '') +
+      '<div class="row">' + of('release').map(btn).join('') + '<button data-clear="1">Clear <kbd>esc</kbd></button></div>' +
+      '<div class="row hint" id="cmdHint"></div>';
   }
+
+  /** Escape text for use inside HTML attributes and content. */
+  const esc = (t) => String(t).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 
   $('cmd').addEventListener('click', (e) => {
     const b = e.target.closest('button');
     if (!b) return;
     if (b.dataset.amt) changeAmount(+b.dataset.amt);
+    else if (b.dataset.skip) changeSkip(+b.dataset.skip);
+    else if (b.dataset.drop) { ui.selected.delete(+b.dataset.drop); ui.previewCmd = null; buildCommandBar(); }
     else if (b.dataset.clear) clearSelection();
     else if (b.dataset.cmd) runCommand(CONFIG.commands.find((c) => c.id === b.dataset.cmd));
   });
-  // Hovering a hold button previews what each train would get.
+  // Pointing at (or pressing) a command button previews what each selected
+  // train would get, on the map, and shows the command's hint.
   $('cmd').addEventListener('pointerover', (e) => {
     const b = e.target.closest('button[data-cmd]');
     ui.previewCmd = b ? CONFIG.commands.find((c) => c.id === b.dataset.cmd) : null;
+    const h = $('cmdHint');
+    if (h) h.textContent = ui.previewCmd ? ui.previewCmd.hint || '' : '';
   });
-  $('cmd').addEventListener('pointerleave', () => (ui.previewCmd = null));
+  $('cmd').addEventListener('pointerleave', () => { ui.previewCmd = null; const h = $('cmdHint'); if (h) h.textContent = ''; });
 
   function changeAmount(dir) {
     const h = CONFIG.holdAmount;
@@ -256,17 +301,28 @@
     if (a) a.textContent = fmt(ui.amount);
   }
 
+  function changeSkip(dir) {
+    const k = CONFIG.skipStops;
+    ui.skip = Math.max(k.min, Math.min(k.max, ui.skip + dir));
+    const a = $('skip');
+    if (a) a.textContent = ui.skip + ' stop' + (ui.skip === 1 ? '' : 's');
+  }
+
+  /** The number a command uses: seconds for a hold, stations for an express. */
+  const paramFor = (cmd) => (cmd.type === 'express' ? ui.skip : ui.amount);
+
   function runCommand(cmd) {
     if (!cmd || !ui.selected.size || ui.ended) return;
-    ui.sim.applyCommand(cmd, [...ui.selected], ui.amount);
+    ui.sim.applyCommand(cmd, [...ui.selected], paramFor(cmd));
     clearSelection();
   }
 
-  /** Map of trainId -> amount for the hovered command, or null. */
+  /** Map of trainId -> preview label for the command being pointed at, or null. */
   function previewPlan() {
     const cmd = ui.previewCmd;
-    if (!cmd || cmd.type !== 'hold' || !ui.selected.size) return null;
-    return new Map(ui.sim.planCommand(cmd, [...ui.selected], ui.amount).map((p) => [p.train, p.amount]));
+    if (!cmd || !ui.selected.size || (cmd.type !== 'hold' && cmd.type !== 'express')) return null;
+    return new Map(ui.sim.planCommand(cmd, [...ui.selected], paramFor(cmd))
+      .map((p) => [p.train, cmd.type === 'express' ? 'skip ' + p.amount : '+' + fmt(p.amount)]));
   }
 
   function clearSelection() {
@@ -317,9 +373,13 @@
 
   canvas.addEventListener('pointermove', (e) => {
     if (!drag) {
-      // Pointer cursor over things you can tap.
+      // Pointer cursor over things you can tap, and a tooltip that says
+      // what the marks on the train or station mean (mouse only; on touch
+      // screens the same text is in the info panel after a tap).
       const p = renderer.toMap(e);
-      canvas.style.cursor = hitTrain(p) || hitStation(p) ? 'pointer' : 'crosshair';
+      const tr = hitTrain(p), st = tr ? null : hitStation(p);
+      canvas.style.cursor = tr || st ? 'pointer' : 'crosshair';
+      if (e.pointerType === 'mouse') showTip(e, tr ? '<b>Train ' + tr.id + '</b><br>' + explainTrain(ui.sim, ui.sim.trains[tr.id - 1]).join('<br>') : st ? explainStation(ui.sim, ui.sim.stations[st.id]) : '');
       return;
     }
     const p = renderer.toMap(e);
@@ -340,7 +400,7 @@
       buildCommandBar();
       if (drag.touch) setBoxMode(false); // one box per press of the button
     } else if (!drag.moved) {
-      onTap(p, drag.touch);
+      onTap(p, drag.touch, drag.add && !drag.touch);
     }
     ui.box = null;
     drag = null;
@@ -350,12 +410,39 @@
   // phone): forget the drag.
   canvas.addEventListener('pointercancel', () => { ui.box = null; drag = null; });
 
+  canvas.addEventListener('pointerleave', () => showTip(null, ''));
+
+  /** Mouse tooltip next to the pointer; empty html hides it. */
+  function showTip(e, html) {
+    const tip = $('tip');
+    if (!html) { tip.hidden = true; return; }
+    tip.innerHTML = html;
+    tip.hidden = false;
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    tip.style.left = Math.min(innerWidth - w - 8, e.clientX + 14) + 'px';
+    tip.style.top = (e.clientY + 18 + h > innerHeight ? e.clientY - h - 12 : e.clientY + 18) + 'px';
+  }
+
+  /** What a station's marks mean, for the tooltip. */
+  function explainStation(sim, st) {
+    const v = renderer.platformView(sim, st);
+    let t = '<b>' + esc(st.name) + '</b><br>';
+    if (v.counts) t += 'Dots: riders waiting (one dot = ' + sim.cfg.ui.dotsPerRider + '), eastbound above the line, westbound below. Red dots: more than half a train is waiting.';
+    else t += 'Crowding hidden (hard mode). Tap to ask staff; they answer after a delay with a rough count.';
+    return t + '<br>Tap for recent dwells.';
+  }
+
   /** A tap (not a drag) on the map. */
-  function onTap(p, touch) {
+  function onTap(p, touch, add) {
     const tr = hitTrain(p, touch);
     if (tr) {
-      // Tapping toggles a train in or out of the selection.
-      ui.selected.has(tr.id) ? ui.selected.delete(tr.id) : ui.selected.add(tr.id);
+      // A tap selects just this train (tap it again to drop it). Shift- or
+      // Ctrl-click adds or removes it without touching the others. Several
+      // trains at once: drag a box (Box select on touch screens).
+      if (add) ui.selected.has(tr.id) ? ui.selected.delete(tr.id) : ui.selected.add(tr.id);
+      else if (ui.selected.size === 1 && ui.selected.has(tr.id)) ui.selected.clear();
+      else { ui.selected.clear(); ui.selected.add(tr.id); }
+      ui.previewCmd = null;
       ui.focus = { type: 'train', id: tr.id };
       buildCommandBar();
       renderInfo();
@@ -437,6 +524,8 @@
   $('again').onclick = () => newGame(ui.level, ui.hard);
   $('restart').onclick = () => newGame(ui.level, ui.hard);
   $('menu').onclick = showMenu;
+  $('keyBtn').onclick = () => { $('key').classList.add('show'); setPaused(true); };
+  $('keyClose').onclick = () => $('key').classList.remove('show');
   $('toMenu').onclick = showMenu;
 
   /**

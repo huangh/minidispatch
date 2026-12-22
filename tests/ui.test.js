@@ -151,10 +151,44 @@ async function run(name, ctxOpts, touch) {
   check(info.text.includes(`On board ${info.load} of ${info.cap}`), `[${name}] info panel "${info.text.slice(0, 80)}" disagrees with load ${info.load}`);
   await page.screenshot({ path: `${OUT}/${name}-2-selected.png`, fullPage: true });
 
-  // Hold it and check the order reached the sim.
+  // Tapping another train selects only that one (no piling up).
+  const other = await page.evaluate((id) => MD.game.ui.sim.active().find((t) => t.id !== id && t.mode === 'run').id, id);
+  await tapTrain(page, other, touch);
+  const sel2 = await page.evaluate(() => [...MD.game.ui.selected]);
+  check(sel2.length === 1 && sel2[0] === other, `[${name}] tapping train ${other} should select only it, got ${sel2}`);
+  const why = await page.evaluate(() => document.querySelector('#info ul.why') && document.querySelector('#info ul.why').textContent);
+  check(!!why && why.includes('riders on board'), `[${name}] info panel should explain the train's marks`);
+  await tapTrain(page, id, touch);
+
+  // Hold it and check the order reached the sim, and only that train.
+  const snap = () => page.evaluate(() => MD.game.ui.sim.trains.map((t) => [t.pendingHold, t.holdTotal, t.skipLeft]));
+  const before = await snap();
   await page.click('button[data-cmd="hold-same"]');
   const held = await page.evaluate((id) => { const t = MD.game.ui.sim.trains[id - 1]; return t.pendingHold + t.holdTotal; }, id);
   check(held === 30, `[${name}] hold did not reach train ${id} (got ${held})`);
+  const after = await snap();
+  after.forEach((v, i) => { if (i + 1 !== id) check(JSON.stringify(v) === JSON.stringify(before[i]), `[${name}] hold on train ${id} also changed train ${i + 1}`); });
+  check(await page.evaluate(() => MD.game.ui.selected.size === 0), `[${name}] selection should clear after an order`);
+
+  // Express: select one train, 2 stops, only it gets it.
+  const ex = await page.evaluate(() => MD.game.ui.sim.active().find((t) => t.mode === 'run' && (t.s % 7) < 4).id);
+  await tapTrain(page, ex, touch);
+  await page.click('button[data-skip="1"]');
+  const before2 = await snap();
+  await page.click('button[data-cmd="express"]');
+  const after2 = await snap();
+  check(after2[ex - 1][2] === 2, `[${name}] express on train ${ex} should skip 2, got ${after2[ex - 1][2]}`);
+  after2.forEach((v, i) => { if (i + 1 !== ex) check(JSON.stringify(v) === JSON.stringify(before2[i]), `[${name}] express on train ${ex} also changed train ${i + 1}`); });
+  await jumpTo(page, (await page.evaluate(() => MD.game.ui.sim.t)) + 1);
+  const exTag = await page.evaluate((ex) => MD.game.renderer.hits.trains.find((h) => h.id === ex).tag, ex);
+  check(/express: skip [12]/.test(exTag || ''), `[${name}] express train should show its tag, shows "${exTag}"`);
+  await page.screenshot({ path: `${OUT}/${name}-2b-express.png`, fullPage: true });
+
+  // Key overlay opens and closes.
+  await page.click('#keyBtn');
+  check(await page.evaluate(() => document.getElementById('key').classList.contains('show')), `[${name}] Key did not open`);
+  await page.screenshot({ path: `${OUT}/${name}-2c-key.png` });
+  await page.click('#keyClose');
 
   if (touch) {
     // Box select: a drag without the button selects nothing...
@@ -175,6 +209,18 @@ async function run(name, ctxOpts, touch) {
     check(some.length > 0, `[${name}] box select selected nothing`);
     const off = await page.evaluate(() => MD.game.ui.boxMode);
     check(off === false, `[${name}] box mode should switch off after one box`);
+  }
+
+  if (!touch) {
+    // Mouse tooltip over a train explains its marks.
+    const tid = await page.evaluate(() => MD.game.ui.sim.active()[0].id);
+    const p = await page.evaluate((id) => { const h = MD.game.renderer.hits.trains.find((x) => x.id === id), r = document.getElementById('map').getBoundingClientRect(); return { x: r.left + h.x / 1000 * r.width, y: r.top + h.y / 360 * r.height }; }, tid);
+    await page.mouse.move(p.x, p.y);
+    await page.waitForTimeout(100);
+    const tip = await page.evaluate(() => !document.getElementById('tip').hidden && document.getElementById('tip').textContent);
+    check(!!tip && tip.includes('Train'), `[${name}] no tooltip over a train`);
+    await page.screenshot({ path: `${OUT}/${name}-2d-tooltip.png` });
+    await page.mouse.move(1, 1);
   }
 
   // End of the shift: stars screen.

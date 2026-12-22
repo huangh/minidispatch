@@ -12,9 +12,12 @@ Everything runs client side.
   (the strip under the map shows when). Levels 2-4 are busier scenarios.
 - **Tap a train** to select it (tap again to drop it), or **drag a box** around several
   (on a phone: press **Box select** first, so the page still scrolls normally).
+- A tap selects only that train; shift-click (or Box select) for several. Orders go to selected trains only.
 - Pick a hold time with **− / +**, then **Hold** (same for all) or **Cascade hold**
-  (lead train 1x, next 2x, next 3x... per direction). **Release** cancels holds.
-  A running train is held at its next stop.
+  (lead train 1x, next 2x, next 3x... per direction). A running train is held at its next stop.
+- **Express** runs a train through the next 1-4 stations to make up time; riders for those
+  stations ride on and are charged extra time. **Release** cancels holds and express orders.
+- **Key** explains every mark on the map; tapping a train explains its current marks.
 - **Space** pauses. **1-4** change speed. **H / C / R** are the commands, **Esc** clears.
 - Tap a **station** to see its recent dwells. In **hard mode** crowding is hidden:
   tapping a station asks staff, who report back after a delay.

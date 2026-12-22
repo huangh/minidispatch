@@ -49,7 +49,7 @@
       this.c = {
         bg: v('--bg'), ink: v('--ink'), mute: v('--mute'), rule: v('--rule'), card: v('--card'),
         line: v('--line'), late: v('--late'), bad: v('--bad'), ok: v('--ok'), you: v('--you'),
-        dead: v('--dead'), stn: v('--stn'),
+        dead: v('--dead'), stn: v('--stn'), exp: v('--exp'),
       };
     }
 
@@ -285,7 +285,9 @@
         roundRect(g, x - 28, y - 15, 56, 30, 8); g.stroke(); g.setLineDash([]);
       }
 
-      // Status tag on the outer side: incident > hold > dwell counter.
+      // Status tag on the outer side, most important first:
+      // breakdown > command preview > pending hold > express > running hold
+      // > waiting at a signal > dwell counter / departure countdown.
       const ty = y + out * 22;
       this.lastTag = null; // tag() records its text here for the tests
       if (stuck && tr.incident) {
@@ -293,15 +295,20 @@
         if (!inc.revealed) this.badge(x + 26, y + out * 12, '?', c.late);
         else this.tag(x, ty, '~' + fmt(Math.max(0, inc.start + inc.estimate - sim.t)), c.bad, true);
       } else if (ui.preview && ui.preview.has(tr.id)) {
-        this.tag(x, ty, '+' + fmt(ui.preview.get(tr.id)), c.you, false);
+        this.tag(x, ty, ui.preview.get(tr.id), c.you, false); // e.g. "+0:30" or "skip 2"
       } else if (tr.pendingHold > 0) {
         this.tag(x, ty, 'hold +' + fmt(tr.pendingHold), c.you, false);
+      } else if (tr.skipLeft > 0) {
+        this.tag(x, ty, 'express: skip ' + tr.skipLeft, c.exp, true);
       } else if (tr.mode !== 'run' && tr.holdTotal > 0) {
         // held by the player: hold time still to run (at a station the hold
         // starts once riders have finished moving)
         this.holdRing(x, y, tr);
         const left = tr.mode === 'dwell' ? tr.holdLeft : tr.depAt - sim.t;
         this.tag(x, ty, 'held ' + fmt(left), c.you, true);
+      } else if (tr.mode === 'run' && tr.atSignal) {
+        // stopped on the track because the train ahead is too close
+        this.tag(x, ty, 'signal', c.bad, false);
       } else if (tr.mode === 'dwell') {
         // dwell counter: time since the doors opened
         this.tag(x, ty, fmt(tr.doorT), c.mute, false);
