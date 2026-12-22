@@ -20,9 +20,9 @@
     // Shift: the scored window of play.
     // ------------------------------------------------------------------
     shift: {
-      clockStart: 7 * 3600 + 30 * 60, // wall clock shown at t=0 (07:30:00)
+      clockStart: 7 * 3600 + 30 * 60, // wall clock shown at t=0 (07:30:00); a level can override
       length: 45 * 60,                // scored game seconds (45 min)
-      warmup: 15 * 60,                // simulated before t=0 so queues and loads look natural; not scored, not playable
+      warmup: 15 * 60,                // simulated before t=0 so queues and loads look natural; not scored, not playable. A level can override
     },
 
     // ------------------------------------------------------------------
@@ -43,8 +43,12 @@
     // ------------------------------------------------------------------
     trains: {
       count: 7,          // trains in service
-      capacity: 100,     // riders a train can carry
-      minGap: 0.22,      // closest a train may follow the one ahead, as a fraction of a segment (signals)
+      capacity: 80,      // riders a train can carry (never exceeded; the sim checks)
+      minGapSeconds: 32, // closest a train may follow the one ahead, in seconds of running (signals); also keeps trains apart on the map
+    },
+    depot: {
+      firstDeparture: 60, // on depot levels, train 1 leaves the west terminal this long after the shift starts (s)
+      appearBefore: 60,   // a train comes out of the depot onto the platform this long before its departure (s)
     },
     timetable: {
       scheduledDwell: 28, // dwell the timetable assumes at intermediate stations (s)
@@ -53,16 +57,44 @@
     },
 
     // ------------------------------------------------------------------
-    // Dwell model. Dwell grows with boardings, which is what makes a late
-    // train get later (it picks up more riders) and the one behind it catch
-    // up: classic bunching.
+    // Dwell model. Doors open, riders get off one at a time, then riders
+    // get on one at a time, then the doors close. Each rider takes a few
+    // seconds, and that time grows when the train is full (people squeeze
+    // past each other) and when the platform is packed (people block the
+    // doors). So a late train that meets a crowd dwells longer, gets later
+    // still, and the train behind catches up: bunching.
+    //
+    // riderSeconds() is the formula. It is plain JavaScript, so you can
+    // replace it with anything; the sim calls it once per rider who moves.
     // ------------------------------------------------------------------
     dwell: {
-      base: 14,        // doors open/close overhead (s)
-      perBoard: 0.55,  // extra seconds per boarding rider
-      perAlight: 0.35, // extra seconds per alighting rider
-      max: 150,        // natural dwell can't exceed this (s); player holds come on top
+      minDwell: 12,    // doors stay open at least this long (s), even for an empty stop
+      closeTime: 4,    // closing the doors once nobody else moves (s)
+      max: 120,        // doors close after this long no matter what (s); player holds come on top
       historySize: 6,  // dwells remembered per train and per station for the info panel
+
+      // Inputs to the formula (all edited here):
+      boardBase: 0.6,      // s per boarding rider on an empty train and quiet platform
+      alightBase: 0.4,     // s per alighting rider on an empty train
+      trainCrowding: 1.5,  // at a full train, each move takes (1 + this) times as long
+      trainCurve: 2,       // how sharply train crowding bites (2 = only near full)
+      platformCrowding: 0.8, // at a packed platform, each move takes (1 + this) times as long
+      platformFull: 60,    // riders waiting on one side that count as "packed"
+
+      /**
+       * Seconds for ONE rider to get off or on.
+       * @param kind  'board' or 'alight'
+       * @param c     { load, capacity, waiting }:
+       *              load      riders on the train right now
+       *              capacity  trains.capacity
+       *              waiting   riders on this platform side right now
+       */
+      riderSeconds(kind, c) {
+        const fill = Math.min(1, c.load / c.capacity);
+        const crowd = Math.min(1, c.waiting / this.platformFull);
+        const base = kind === 'board' ? this.boardBase : this.alightBase;
+        return base * (1 + this.trainCrowding * fill ** this.trainCurve) * (1 + this.platformCrowding * crowd);
+      },
     },
 
     // ------------------------------------------------------------------
@@ -129,6 +161,7 @@
       defaultSpeed: 1,          // index into speeds
       simStep: 0.25,            // fixed simulation tick (game s)
       autoPauseOnIncident: true,
+      checkEvery: 5,            // run the sim's validity checks every this many game seconds (0 = off)
       dotsPerRider: 2,          // one queue dot on the map = this many riders
       maxDots: 24,              // dots drawn per platform before the rest is just a number
       gapWarn: 1.3,             // headway bracket turns amber above this x scheduled headway

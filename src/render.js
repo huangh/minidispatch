@@ -102,7 +102,7 @@
       this.drawStations(sim, ui);
       this.drawGhosts(sim);
       this.drawBrackets(sim);
-      for (const tr of sim.trains) this.drawTrain(sim, tr, ui);
+      for (const tr of sim.active()) this.drawTrain(sim, tr, ui); // depot trains are listed under the map instead
 
       // Drag-select box.
       if (ui.box) {
@@ -147,6 +147,8 @@
 
         // What the player is allowed to see of the platform.
         const view = this.platformView(sim, st);
+        this.hits.stations.drawn = this.hits.stations.drawn || [];
+        this.hits.stations.drawn[st.k] = view.counts ? view.counts.slice() : null; // what the map shows (tests)
         if (view.counts) {
           for (let dir = 0; dir < 2; dir++) {
             if ((dir === 0 && st.k === sim.line.N - 1) || (dir === 1 && st.k === 0)) continue; // no service that way
@@ -204,10 +206,10 @@
     drawGhosts(sim) {
       const g = this.ctx, c = this.c;
       g.setLineDash([4, 3]); g.lineWidth = 1.5; g.strokeStyle = withAlpha(c.line, 0.6);
-      for (const tr of sim.trains) {
+      for (const tr of sim.active()) {
         if (Math.abs(sim.lateness(tr)) < sim.cfg.ui.lateWarn) continue;
         const p = this.trainXY(sim, sim.scheduledS(tr));
-        roundRect(g, p.x - 18, p.y - 9, 36, 18, 4); g.stroke();
+        roundRect(g, p.x - 22, p.y - 10, 44, 20, 4); g.stroke();
       }
       g.setLineDash([]);
     }
@@ -218,12 +220,9 @@
      */
     drawBrackets(sim) {
       const g = this.ctx, c = this.c, u = sim.cfg.ui, Hs = sim.line.H;
-      const ord = sim.order();
-      for (const tr of ord) {
-        const lead = sim.leader(tr, ord);
+      for (const { tr, lead, gap } of sim.gapPairs()) {
         const a = this.trainXY(sim, tr.s, tr.mode === 'layover'), b = this.trainXY(sim, lead.s, lead.mode === 'layover');
         if (a.dir !== b.dir) continue; // pair spans a terminal: skip
-        const gap = sim.gapAhead(tr, ord);
         const col = gap > Hs * u.gapBad ? c.bad : gap > Hs * u.gapWarn || gap < Hs * u.gapTight ? c.late : c.ok;
         const y = a.dir === 0 ? LY - BY : LY + BY, tick = a.dir === 0 ? 5 : -5;
         g.strokeStyle = col; g.lineWidth = 1.5;
@@ -250,64 +249,76 @@
       // Breakdown pulse.
       if (stuck) {
         const p = (ui.now / 900) % 1;
-        g.beginPath(); g.arc(x, y, 16 + p * 16, 0, Math.PI * 2);
+        g.beginPath(); g.arc(x, y, 20 + p * 16, 0, Math.PI * 2);
         g.strokeStyle = withAlpha(c.bad, (1 - p) * 0.6); g.lineWidth = 2; g.stroke();
       }
 
       // Body, with a pointed nose in the direction of travel.
+      //   [ (id)  load ]>    id in a white disc at the back,
+      //                      riders on board in the middle,
+      //                      white bar along the bottom = how full.
       const fill = stuck ? c.dead : c.line;
+      const f = dir === 0 ? 1 : -1; // +1 nose to the right, -1 nose to the left
       g.fillStyle = fill;
       g.beginPath();
-      if (dir === 0) { g.moveTo(x - 18, y - 9); g.lineTo(x + 12, y - 9); g.lineTo(x + 19, y); g.lineTo(x + 12, y + 9); g.lineTo(x - 18, y + 9); }
-      else { g.moveTo(x + 18, y - 9); g.lineTo(x - 12, y - 9); g.lineTo(x - 19, y); g.lineTo(x - 12, y + 9); g.lineTo(x + 18, y + 9); }
+      g.moveTo(x - 22 * f, y - 10); g.lineTo(x + 15 * f, y - 10); g.lineTo(x + 23 * f, y);
+      g.lineTo(x + 15 * f, y + 10); g.lineTo(x - 22 * f, y + 10);
       g.closePath(); g.fill();
       if (!stuck && Math.abs(late) >= cfg.ui.lateWarn) { g.strokeStyle = c.late; g.lineWidth = 3; g.stroke(); }
 
-      // Load bar along the bottom edge (riders on board / capacity).
-      const load = tr.riders.length / cfg.trains.capacity;
-      g.fillStyle = 'rgba(255,255,255,0.35)'; g.fillRect(x - 15, y + 3, 30, 4);
-      g.fillStyle = load >= 1 ? '#ffd9a0' : '#fff'; g.fillRect(x - 15, y + 3, 30 * Math.min(1, load), 4);
+      const cap = cfg.trains.capacity, n = tr.riders.length;
+      g.fillStyle = 'rgba(255,255,255,0.35)'; g.fillRect(x - 20, y + 5, 36, 3);
+      g.fillStyle = n >= cap ? '#ffd9a0' : '#fff'; g.fillRect(f === 1 ? x - 20 : x + 16 - 36 * Math.min(1, n / cap), y + 5, 36 * Math.min(1, n / cap), 3);
 
-      // Train number.
-      g.fillStyle = '#fff'; g.font = '700 11px Jost, system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
-      g.fillText(String(tr.id), x, y - 2);
+      // Train number in a disc at the back.
+      const bx = x - 13 * f;
+      g.beginPath(); g.arc(bx, y - 1, 7, 0, Math.PI * 2); g.fillStyle = '#fff'; g.fill();
+      g.fillStyle = fill; g.font = '700 10px Jost, system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+      g.fillText(String(tr.id), bx, y - 0.5);
+      // Riders on board.
+      g.fillStyle = '#fff'; g.font = '700 11px Jost, system-ui, sans-serif';
+      g.fillText(String(n), x + 5 * f, y - 1);
 
       // Selection outline.
       if (sel) {
         g.strokeStyle = c.you; g.lineWidth = 2.5; g.setLineDash([5, 3]); g.lineDashOffset = -(ui.now / 60) % 8;
-        roundRect(g, x - 24, y - 14, 48, 28, 8); g.stroke(); g.setLineDash([]);
+        roundRect(g, x - 28, y - 15, 56, 30, 8); g.stroke(); g.setLineDash([]);
       }
 
       // Status tag on the outer side: incident > hold > dwell counter.
       const ty = y + out * 22;
+      this.lastTag = null; // tag() records its text here for the tests
       if (stuck && tr.incident) {
         const inc = tr.incident;
-        if (!inc.revealed) this.badge(x + 22, y + out * 12, '?', c.late);
+        if (!inc.revealed) this.badge(x + 26, y + out * 12, '?', c.late);
         else this.tag(x, ty, '~' + fmt(Math.max(0, inc.start + inc.estimate - sim.t)), c.bad, true);
       } else if (ui.preview && ui.preview.has(tr.id)) {
         this.tag(x, ty, '+' + fmt(ui.preview.get(tr.id)), c.you, false);
       } else if (tr.pendingHold > 0) {
         this.tag(x, ty, 'hold +' + fmt(tr.pendingHold), c.you, false);
       } else if (tr.mode !== 'run' && tr.holdTotal > 0) {
-        // held by the player: show time until the doors close
+        // held by the player: hold time still to run (at a station the hold
+        // starts once riders have finished moving)
         this.holdRing(x, y, tr);
-        const left = tr.mode === 'dwell' ? tr.natLeft + tr.holdLeft : tr.depAt - sim.t;
+        const left = tr.mode === 'dwell' ? tr.holdLeft : tr.depAt - sim.t;
         this.tag(x, ty, 'held ' + fmt(left), c.you, true);
       } else if (tr.mode === 'dwell') {
-        // dwell counter: seconds since doors opened
-        this.tag(x, ty, fmt(sim.t - tr.arrivedAt), c.mute, false);
+        // dwell counter: time since the doors opened
+        this.tag(x, ty, fmt(tr.doorT), c.mute, false);
       } else if (tr.mode === 'layover') {
         this.tag(x, ty, 'dep ' + fmt(tr.depAt - sim.t), c.mute, false);
       }
 
-      this.hits.trains.push({ id: tr.id, x, y, w: 48, h: 30 });
+      // Hit box for taps, plus what was drawn (the UI tests compare these
+      // numbers with the sim to make sure the picture tells the truth).
+      this.hits.trains.push({ id: tr.id, x, y, w: 56, h: 30, load: n, tag: this.lastTag, selected: sel });
     }
 
     /** Blue ring that drains as a hold counts down. */
     holdRing(x, y, tr) {
       const g = this.ctx, f = tr.holdTotal ? Math.max(0, Math.min(1, tr.holdLeft / tr.holdTotal)) : 1;
       g.strokeStyle = this.c.you; g.lineWidth = 3;
-      g.beginPath(); g.arc(x, y, 22, -Math.PI / 2, -Math.PI / 2 + f * Math.PI * 2); g.stroke();
+      g.beginPath(); g.arc(x, y, 26, -Math.PI / 2, -Math.PI / 2 + f * Math.PI * 2); g.stroke();
     }
 
     /** Pill-shaped label. */
@@ -319,6 +330,7 @@
       if (solid) { g.fillStyle = color; g.fill(); g.fillStyle = '#fff'; }
       else { g.fillStyle = this.c.stn; g.fill(); g.strokeStyle = color; g.lineWidth = 1.5; g.stroke(); g.fillStyle = color; }
       g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, x, y + 0.5);
+      this.lastTag = text;
     }
 
     /** Round badge (used for the "?" unknown-cause marker). */

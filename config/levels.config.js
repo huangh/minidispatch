@@ -15,7 +15,17 @@
  *               (index from 0 at the west end, or 'busy' for a busy one)
  *               for `duration` seconds. Not announced: you have to notice.
  *
- * `at` is game seconds after the shift starts (0 = 07:30).
+ * `at` is game seconds after the shift starts (t = 0).
+ *
+ * Optional level fields:
+ *   startEmpty  true = no trains on the line at t = 0. They leave the depot
+ *               at the west terminal one at a time, each on its first
+ *               scheduled departure (shown in the "Depot" strip).
+ *   demandRamp  [[t, multiplier], ...] scales rider demand over the shift,
+ *               linear between points (e.g. a quiet start that builds up).
+ *   config      partial copy of game.config.js; anything here overrides the
+ *               main config for this level only (deep merge).
+ *
  * Add a level by copying one of these blocks.
  */
 (function (root) {
@@ -24,6 +34,20 @@
   MD.LEVELS = [
     {
       id: 1,
+      name: 'First trains',
+      seed: 5,
+      blurb: 'Early morning. Trains leave the depot one by one; a small hiccup later.',
+      startEmpty: true,
+      demandRamp: [[0, 0.25], [20 * 60, 0.6], [45 * 60, 1.0]],
+      config: { shift: { clockStart: 5 * 3600 + 30 * 60, warmup: 0 } },
+      events: [
+        { type: 'breakdown', at: 32 * 60, train: 2, duration: 3 * 60, revealAfter: 60,
+          cause: 'Door fault', estimateError: 0.3 },
+      ],
+    },
+    // --- Busier scenarios, kept for later ---------------------------------
+    {
+      id: 2,
       name: 'Morning wobble',
       seed: 11,
       blurb: 'A train stops mid-line. Keep the gaps even.',
@@ -33,7 +57,7 @@
       ],
     },
     {
-      id: 2,
+      id: 3,
       name: 'Crowd and a stall',
       seed: 27,
       blurb: 'A crowd builds somewhere, then a train stalls.',
@@ -44,7 +68,7 @@
       ],
     },
     {
-      id: 3,
+      id: 4,
       name: 'Long day',
       seed: 53,
       blurb: 'Two incidents, uneven spacing.',

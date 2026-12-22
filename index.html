@@ -22,10 +22,10 @@
   :root {
     --bg: #F4F1EA; --card: #ffffff; --ink: #1d1d1f; --mute: #8a877f; --rule: #e6e2d8;
     --line: #E5423B; --late: #D9822B; --bad: #C0392B; --ok: #3f8f52; --you: #2F6FDB;
-    --dead: #9A9A9A; --stn: #ffffff;
+    --dead: #9A9A9A; --stn: #ffffff; --map: #EAE5D8;
   }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: #17191d; --card: #22252b; --ink: #eceae4; --mute: #8f939b; --rule: #30343b; --stn: #17191d; }
+    :root { --bg: #17191d; --card: #22252b; --ink: #eceae4; --mute: #8f939b; --rule: #30343b; --stn: #17191d; --map: #1f2227; }
   }
   * { box-sizing: border-box; min-width: 0; }
   body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.45 Jost, system-ui, -apple-system, Segoe UI, sans-serif; }
@@ -38,17 +38,27 @@
   .kpi small { display: block; color: var(--mute); font-size: 12px; }
   .kpi b { font-size: 22px; line-height: 1.1; font-variant-numeric: tabular-nums; }
 
-  #map { width: 100%; display: block; touch-action: none; cursor: crosshair; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  /* The map is the selection area: tinted so you can see where it ends. */
+  #map { width: 100%; display: block; touch-action: none; cursor: crosshair; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+         background: var(--map); border-radius: 14px; box-shadow: 0 0 0 1px var(--rule) inset; }
+  /* Touch: let the page scroll over the map unless box select is on. */
+  /* .touch is set on <html> by a script below when the device has a touch screen. */
+  .touch #map { touch-action: pan-x pan-y; } .touch #map.boxing { touch-action: none; box-shadow: 0 0 0 3px var(--you) inset; }
+  #boxBtn { display: none; } .touch #boxBtn { display: inline-block; }
+  #depot { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; font-size: 14px; margin: 6px 0 8px; }
+  #depot[hidden] { display: none; }
+  .chip { background: var(--card); border-radius: 12px; padding: 2px 10px; box-shadow: 0 0 0 1px var(--rule) inset; white-space: nowrap; }
+  #checks { font-size: 12px; } #checks.bad { color: var(--bad); font-weight: 700; }
   #mapWrap { margin: 10px 0 4px; }
   #rotate { display: none; color: var(--mute); font-size: 13px; margin: 0; }
   /* Phones in portrait: keep the map at a playable size and let it scroll
-     sideways. Taps still select; a box-drag needs to start mostly vertical. */
+     sideways. Taps select; "Box select" draws a box. */
   @media (max-width: 700px) and (orientation: portrait) {
     #mapWrap { overflow-x: auto; margin-inline: -16px; padding-inline: 8px; }
-    #map { width: 760px; max-width: none; touch-action: pan-x; }
+    #map { width: 760px; max-width: none; }
     #rotate { display: block; }
   }
-  @media (hover: none) { kbd { display: none; } }
+  .touch kbd { display: none; }
   @media (max-width: 700px) {
     h1 { font-size: 22px; } .sub { display: none; }
     .kpis { gap: 14px; } .kpi b { font-size: 17px; } .kpi small { font-size: 11px; }
@@ -105,13 +115,17 @@
   .cmp .h { color: var(--mute); font-size: 13px; }
   label.chk { display: flex; gap: 8px; align-items: center; margin: 6px 0; cursor: pointer; }
 </style>
+<script>
+  // Touch screen? Then the map lets the page scroll and offers "Box select".
+  if (navigator.maxTouchPoints > 0 || 'ontouchstart' in window) document.documentElement.classList.add('touch');
+</script>
 </head>
 <body>
 <main>
   <header>
     <div>
       <h1 id="title">Line control</h1>
-      <p class="sub">Tap trains (or drag a box) to select, then hold them to even out the gaps. Space pauses.</p>
+      <p class="sub">Tap trains to select them, then hold them to even out the gaps. Space pauses.</p>
     </div>
     <div class="kpis">
       <div class="kpi"><small>Clock</small><b id="kClock">07:30:00</b></div>
@@ -124,12 +138,14 @@
 
   <div id="mapWrap"><canvas id="map" aria-label="Line map with trains, stations and waiting riders"></canvas></div>
   <p id="rotate">Swipe the map sideways, or turn your phone for the whole line.</p>
+  <div id="depot" hidden></div>
 
   <!-- Command bar: rebuilt from CONFIG.commands whenever the selection changes -->
   <div id="cmd"></div>
 
   <div class="bar">
     <button id="pause">Pause <kbd>space</kbd></button>
+    <button id="boxBtn">Box select</button>
     <span id="speeds"></span>
     <span class="sp"></span>
     <button id="restart">Restart</button>
@@ -144,6 +160,7 @@
   <footer>
     <span id="legend">Brackets: gap to the train ahead (green on plan, amber drifting, red too big). Dashed box: where a late train should be. White bar on a train: how full it is. Hard mode: ◉ cam = live camera, ? = unknown, tap to ask staff.</span>
     <span class="sp"></span>
+    <span id="checks"></span>
     <button id="download">Download run log (JSON)</button>
   </footer>
 </main>
@@ -152,7 +169,7 @@
 <div class="overlay" id="start">
   <div class="panel">
     <h2>minidispatch</h2>
-    <p class="muted" style="margin:0">You run one subway line for a 45 minute shift.</p>
+    <p class="muted" style="margin:0">You run one subway line for a 45 minute shift. Start with level 1.</p>
     <ul>
       <li>Something will go wrong. Trains then bunch up and riders wait.</li>
       <li>Select trains and <b>hold</b> them at stations to spread them out again.</li>

@@ -78,6 +78,32 @@
     return a;
   }
 
+  /**
+   * Deep merge for level overrides: returns a copy of `base` with every
+   * key in `over` replaced (objects merged, everything else overwritten).
+   * Functions in the config (like dwell.riderSeconds) are kept.
+   */
+  function deepMerge(base, over) {
+    if (!over) return base;
+    const out = Array.isArray(base) ? base.slice() : Object.assign({}, base);
+    for (const k of Object.keys(over)) {
+      const b = base ? base[k] : undefined, o = over[k];
+      out[k] = b && o && typeof b === 'object' && typeof o === 'object' && !Array.isArray(o) ? deepMerge(b, o) : o;
+    }
+    return out;
+  }
+
+  /** Piecewise-linear lookup in [[t, value], ...] (flat outside the ends). */
+  function ramp(points, t) {
+    if (!points || !points.length) return 1;
+    if (t <= points[0][0]) return points[0][1];
+    for (let i = 1; i < points.length; i++) {
+      const [t1, v1] = points[i];
+      if (t <= t1) { const [t0, v0] = points[i - 1]; return v0 + ((v1 - v0) * (t - t0)) / (t1 - t0 || 1); }
+    }
+    return points[points.length - 1][1];
+  }
+
   /** Format seconds as m:ss (negative values clamp to 0:00). */
   function fmt(sec) {
     sec = Math.max(0, Math.round(sec));
@@ -144,6 +170,9 @@
       TD[p + 1] = TA[p + 1] + (terminal ? tt.layover : tt.scheduledDwell);
     }
     const C = TD[L]; // a full cycle ends with the west-terminal layover
+    // cum[p] = running seconds from the west terminal to stop p (no dwell)
+    const cum = [0];
+    for (let p = 0; p < L; p++) cum.push(cum[p] + R(p));
     const H = C / cfg.trains.count; // scheduled headway
 
     // --- Resolve level events against this line (e.g. 'busy' station).
@@ -156,7 +185,7 @@
       return ev;
     }).sort((a, b) => a.at - b.at);
 
-    return { N, SEG, L, runs, xs, names, stations, busy, cameras, R, TA, TD, C, H, events };
+    return { N, SEG, L, runs, xs, names, stations, busy, cameras, R, TA, TD, C, H, cum, events };
   }
 
   /**
@@ -177,11 +206,12 @@
     for (const st of line.stations) {
       const surges = line.events.filter((e) => e.type === 'surge' && e.station === st.k);
       const rateAt = (t) => {
-        let r = st.rate * (1 + d.waveAmplitude * Math.sin((2 * Math.PI * t) / d.wavePeriod + st.phase));
+        let r = st.rate * ramp(level.demandRamp, t) * (1 + d.waveAmplitude * Math.sin((2 * Math.PI * t) / d.wavePeriod + st.phase));
         for (const s of surges) if (t >= s.at && t < s.at + s.duration) r += s.extraRate;
         return Math.max(0, r);
       };
-      const maxRate = st.rate * (1 + d.waveAmplitude) + surges.reduce((a, s) => a + s.extraRate, 0);
+      const maxRamp = level.demandRamp ? Math.max(...level.demandRamp.map((p) => p[1])) : 1;
+      const maxRate = st.rate * maxRamp * (1 + d.waveAmplitude) + surges.reduce((a, s) => a + s.extraRate, 0);
       if (maxRate <= 0) continue;
 
       // Destination weights: every other station, weighted by attraction.
@@ -215,6 +245,7 @@
      *               can see, never the physics, so the baseline is shared.
      */
     constructor(cfg, level, opts = {}) {
+      cfg = deepMerge(cfg, level.config); // per-level overrides
       this.cfg = cfg;
       this.level = level;
       this.hard = !!opts.hard;
@@ -227,6 +258,8 @@
       this.radio = [];        // the subset shown to the player as messages
       this.pendingEvents = this.line.events.slice();
       this.logging = false;   // stays off during warmup
+      this.problems = [];     // validity-check failures (should stay empty)
+      this.nextCheck = 0;     // next game time to run validate()
 
       // Station runtime state: who is waiting, recent dwells, staff reports.
       this.stations = this.line.stations.map((s) => ({
@@ -240,7 +273,8 @@
       this.trains = this.placeTrains();
       this.advance(cfg.shift.warmup); // warm up to t = 0
       this.logging = true;
-      this.emit('shift-start', {}, 'Shift started. ' + this.line.names[0] + ' to ' + this.line.names[this.line.N - 1] + ', ' + cfg.trains.count + ' trains.');
+      this.emit('shift-start', {}, 'Shift started. ' + this.line.names[0] + ' to ' + this.line.names[this.line.N - 1] + ', ' + cfg.trains.count + ' trains' +
+        (level.startEmpty ? ', all in the depot. They leave one at a time from ' + this.line.names[0] + '.' : '.'));
     }
 
     // ---------------------------------------------------------------
@@ -255,24 +289,41 @@
     placeTrains() {
       const { C, H, TD, TA, L, SEG } = this.line;
       const trains = [];
+      const empty = !!this.level.startEmpty;
+      const lead = this.cfg.depot.firstDeparture; // depot levels: first train leaves this long after t = 0
       for (let i = 0; i < this.cfg.trains.count; i++) {
-        const ph = md(-i * H, C); // train 1 leads, the rest follow at one headway each
+        // Train 1 leads, the rest follow at one headway each. On a depot
+        // level, shift everyone so train 1's first departure is at `lead`.
+        const ph = md(-i * H - (empty ? lead + this.t : 0), C);
         const tau = md(this.t + ph, C); // where in the cycle this train is now
         const tr = {
           id: i + 1, ph,
           s: 0, mode: 'run', stopP: 0,
-          natLeft: 0, natTotal: 0, holdLeft: 0, holdTotal: 0, pendingHold: 0,
+          // dwell state (see updateTrain): doors-open time, riders still to
+          // get off, banked rider-moving time, closing countdown
+          doorT: 0, toAlight: [], flow: 0, closeLeft: 0,
+          holdLeft: 0, holdTotal: 0, pendingHold: 0,
           depAt: 0, baseDepAt: 0, arrivedAt: this.t,
           riders: [], dwellHist: [],
           stuckUntil: -Infinity, incident: null,
-          lastBoard: 0, lastAlight: 0,
+          stopBoard: 0, stopAlight: 0, // riders on / off at the current or last stop
+          deployAt: null, // depot levels: when the train appears at the terminal
+          deployedAt: -Infinity, // when it came out of the depot (-Infinity = started on the line)
         };
+        if (empty) {
+          // Waits in the depot until shortly before its first departure.
+          tr.mode = 'depot';
+          tr.baseDepAt = tr.depAt = this.t + md(-(this.t + ph), C);
+          tr.deployAt = Math.max(this.t, tr.depAt - this.cfg.depot.appearBefore);
+          trains.push(tr);
+          continue;
+        }
         // Walk the timetable to find where tau falls.
         for (let p = 0; p < L; p++) {
           if (tau < TD[p]) { // dwelling at stop p (only reachable for p > 0)
             tr.s = p; tr.stopP = p;
             if (p === SEG) { tr.mode = 'layover'; tr.depAt = tr.baseDepAt = this.t + (TD[p] - tau); }
-            else { tr.mode = 'dwell'; tr.natLeft = tr.natTotal = TD[p] - tau; }
+            else { tr.mode = 'dwell'; tr.doorT = this.cfg.timetable.scheduledDwell - (TD[p] - tau); tr.closeLeft = this.cfg.dwell.closeTime; }
             break;
           }
           if (tau < TA[p + 1]) { // running on the segment after stop p
@@ -302,6 +353,21 @@
     /** Position along the drawn line (station index, fractional) for loop s. */
     lineK(s) { s = md(s, this.line.L); return s <= this.line.SEG ? s : this.line.L - s; }
 
+    /**
+     * Distance along the loop in RUNNING SECONDS (no dwell): how long a
+     * train takes to drive from the west terminal to loop position s.
+     */
+    distOf(s) {
+      const j = Math.floor(s + 1e-9) % this.line.L;
+      return this.line.cum[j] + (s - j) * this.line.R(j);
+    }
+
+    /** Running seconds from train a forward to train b (the whole loop if b is a). */
+    gapDist(a, b) {
+      const D = this.line.cum[this.line.L];
+      return a === b ? D : md(this.distOf(b.s) - this.distOf(a.s), D);
+    }
+
     /** Scheduled cycle time at which a train passes loop position s. */
     timeAt(s) {
       const j = Math.floor(s + 1e-9) % this.line.L;
@@ -319,8 +385,11 @@
       return 0;
     }
 
-    /** Trains sorted by loop position (used to find the train ahead). */
-    order() { return this.trains.slice().sort((a, b) => a.s - b.s); }
+    /** Trains on the line (not in the depot). */
+    active() { return this.trains.filter((tr) => tr.mode !== 'depot'); }
+
+    /** Active trains sorted by loop position (used to find the train ahead). */
+    order() { return this.active().sort((a, b) => a.s - b.s); }
 
     /** The train directly ahead of tr (the next one along the loop). */
     leader(tr, ord = this.order()) {
@@ -339,6 +408,20 @@
     }
 
     /**
+     * Every meaningful "train -> train ahead" pair with its gap in seconds.
+     * While trains are still coming out of the depot, the front train has
+     * nobody ahead of it: its "leader" would be the newest train, all the
+     * way round the loop. That pair is left out until every train is out.
+     */
+    gapPairs(ord = this.order()) {
+      if (ord.length < 2) return [];
+      const deploying = ord.length < this.trains.length;
+      return ord
+        .map((tr) => ({ tr, lead: this.leader(tr, ord), gap: this.gapAhead(tr, ord) }))
+        .filter((p) => !(deploying && p.lead.deployedAt > p.tr.deployedAt));
+    }
+
+    /**
      * Seconds late (+) or early (-) versus the timetable. For a train
      * standing at a stop we compare its EXPECTED departure, so a hold shows
      * up as lateness straight away.
@@ -346,9 +429,23 @@
     lateness(tr) {
       const { C, TD } = this.line;
       const wrap = (v) => md(v + C / 2, C) - C / 2;
+      if (tr.mode === 'depot') return 0;
       if (tr.mode === 'run') return wrap(this.t + tr.ph - this.timeAt(tr.s));
-      const expDep = tr.mode === 'layover' ? tr.depAt : this.t + tr.natLeft + tr.holdLeft;
-      return wrap(expDep + tr.ph - TD[tr.stopP]);
+      return wrap(this.expectedDeparture(tr) + tr.ph - TD[tr.stopP]);
+    }
+
+    /**
+     * Best guess of when a standing train will leave: at a terminal, its
+     * departure slot; at a station, the rider moves still to do (at base
+     * speed), the minimum dwell, closing the doors and any hold.
+     */
+    expectedDeparture(tr) {
+      if (tr.mode === 'layover' || tr.mode === 'depot') return tr.depAt;
+      const d = this.cfg.dwell;
+      const q = this.platformQueue(tr);
+      const moves = tr.toAlight.length * d.alightBase + Math.min(q.length, this.cfg.trains.capacity - tr.riders.length) * d.boardBase;
+      const natural = Math.max(d.minDwell - tr.doorT, moves) + (tr.closeLeft || d.closeTime);
+      return this.t + Math.min(natural, Math.max(0, d.max - tr.doorT) + d.closeTime) + tr.holdLeft;
     }
 
     /** Where this train should be right now according to the timetable. */
@@ -387,9 +484,43 @@
         if (st.asking && t >= st.asking.doneAt) this.finishStaffReport(st);
       }
 
-      // 4. Trains. Sort once so every train can see the one ahead.
+      // 4. Depot: trains whose time has come appear at the west terminal,
+      //    as long as the platform is free.
+      for (const tr of this.trains) {
+        if (tr.mode === 'depot' && t >= tr.deployAt) this.tryDeploy(tr);
+      }
+
+      // 5. Trains. Sort once so every train can see the one ahead.
       const ord = this.order();
       for (const tr of ord) this.updateTrain(tr, dt, ord);
+
+      // 6. Every few seconds, check that the state still makes sense.
+      const every = this.cfg.ui.checkEvery;
+      if (every > 0 && t >= this.nextCheck) {
+        this.nextCheck = t + every;
+        const bad = this.validate();
+        if (bad.length) {
+          this.problems.push(...bad.map((m) => ({ t, m })));
+          if (typeof console !== 'undefined') console.error('minidispatch sim check failed at t=' + t.toFixed(1), bad);
+        }
+      }
+    }
+
+    /** Put a depot train onto the west terminal platform if it is free. */
+    tryDeploy(tr) {
+      // Free if no train is within minGapSeconds of the terminal, either
+      // just leaving it or about to arrive there.
+      const D = this.line.cum[this.line.L], gap = this.cfg.trains.minGapSeconds;
+      const blocked = this.active().some((o) => { const d = this.distOf(o.s); return d < gap || D - d < gap; });
+      if (blocked) return;
+      tr.mode = 'layover';
+      tr.deployedAt = this.t;
+      tr.s = 0; tr.stopP = 0; tr.arrivedAt = this.t; tr.doorT = 0; tr.flow = 0; tr.toAlight = [];
+      tr.stopBoard = tr.stopAlight = 0;
+      tr.baseDepAt = Math.max(tr.depAt, this.t + this.cfg.timetable.minLayover);
+      tr.depAt = tr.baseDepAt + tr.pendingHold;
+      tr.holdTotal = tr.pendingHold; tr.pendingHold = 0;
+      this.emit('deploy', { train: tr.id, departs: Math.round(tr.depAt) }, 'Train ' + tr.id + ' is out of the depot at ' + this.line.names[0] + '.', 'ok');
     }
 
     /** Move one train forward by dt according to its mode. */
@@ -414,40 +545,104 @@
         const { L, R } = this.line;
         const base = Math.floor(tr.s + 1e-9);       // stop we last left
         const nextStop = base + 1;                 // stop we are heading to (may equal L)
-        let ns = tr.s + dt / R(base % L);          // free-running progress
+        // Work in "running seconds" along the loop (see distOf): a train
+        // covers dt of them per tick, but must stay minGapSeconds behind the
+        // train ahead (signals). This also keeps trains from overlapping on
+        // the map.
         const lead = this.leader(tr, ord);
-        const gap = md(lead.s - tr.s, L) || L;
-        ns = Math.min(ns, tr.s + gap - this.cfg.trains.minGap); // don't get too close (signals)
-        if (ns >= nextStop - 1e-9) {
+        const room = this.gapDist(tr, lead) - this.cfg.trains.minGapSeconds;
+        const adv = Math.min(dt, room);
+        if (adv <= 0) return; // waiting at a signal
+        const d = this.distOf(tr.s) + adv;
+        const cum = this.line.cum;
+        if (d >= cum[nextStop] - 1e-9) {
           tr.s = nextStop % L;
           this.arrive(tr);
-        } else if (ns > tr.s) {
-          tr.s = ns;
+        } else {
+          tr.s = base + (d - cum[base]) / R(base % L);
         }
         return;
       }
 
       if (tr.mode === 'dwell') {
-        // Doors are open: late arrivals on the platform keep boarding and
-        // stretch the natural dwell (not the player's hold).
-        const n = this.board(tr);
-        if (n && tr.natLeft > 0) {
-          const extra = Math.min(n * this.cfg.dwell.perBoard, this.cfg.dwell.max - tr.natTotal);
-          if (extra > 0) { tr.natLeft += extra; tr.natTotal += extra; }
+        tr.doorT += dt;
+        // Riders get off, then on, one at a time (see moveRiders).
+        let pending = this.moveRiders(tr, dt);
+        const d = this.cfg.dwell;
+        if (tr.doorT >= d.max) {
+          // Doors close no matter what. Nobody is carried past their stop:
+          // anyone still getting off does so now; boarding stops.
+          this.alightAll(tr);
+          pending = false;
         }
-        // Count down the natural dwell first, then any hold.
-        let rem = dt;
-        if (tr.natLeft > 0) { const u = Math.min(rem, tr.natLeft); tr.natLeft -= u; rem -= u; }
-        if (rem > 0 && tr.holdLeft > 0) tr.holdLeft = Math.max(0, tr.holdLeft - rem);
-        if (!stuck && tr.natLeft <= 0 && tr.holdLeft <= 0) this.depart(tr);
+        if (stuck) return; // doors stay open while the train can't move
+        if (pending || tr.doorT < d.minDwell) { tr.closeLeft = d.closeTime; return; }
+        // Natural dwell is over. A player hold keeps the doors open now.
+        if (tr.holdLeft > 0) { tr.holdLeft = Math.max(0, tr.holdLeft - dt); return; }
+        tr.closeLeft -= dt;
+        if (tr.closeLeft <= 0) this.depart(tr);
         return;
       }
 
       if (tr.mode === 'layover') {
-        this.board(tr);
+        tr.doorT += dt;
+        this.moveRiders(tr, dt);
         tr.holdLeft = Math.max(0, tr.depAt - Math.max(t, tr.baseDepAt)); // for display
-        if (!stuck && t >= tr.depAt) this.depart(tr);
+        if (!stuck && t >= tr.depAt) {
+          this.alightAll(tr); // a very full train could still be emptying
+          this.depart(tr);
+        }
       }
+    }
+
+    /**
+     * Move riders through the doors for dt seconds. Each rider costs
+     * cfg.dwell.riderSeconds() seconds, worked out from how full the train
+     * and the platform are at that moment. Unused time is banked in
+     * tr.flow so a slow rider can take longer than one tick. Returns true
+     * if anyone is still waiting to get off or on.
+     */
+    moveRiders(tr, dt) {
+      const d = this.cfg.dwell, cap = this.cfg.trains.capacity;
+      const q = this.platformQueue(tr);
+      const hasWork = () => tr.toAlight.length > 0 || (q.length > 0 && tr.riders.length < cap);
+      if (!hasWork()) { tr.flow = 0; return false; }
+      tr.flow += dt;
+      while (hasWork()) {
+        const alighting = tr.toAlight.length > 0;
+        const cost = d.riderSeconds(alighting ? 'alight' : 'board', { load: tr.riders.length, capacity: cap, waiting: q.length });
+        if (tr.flow < cost) break;
+        tr.flow -= cost;
+        if (alighting) this.alightOne(tr, tr.toAlight.shift());
+        else this.boardOne(tr, q.shift());
+      }
+      return hasWork();
+    }
+
+    /** One rider gets off. */
+    alightOne(tr, r) {
+      const i = tr.riders.indexOf(r);
+      if (i >= 0) tr.riders.splice(i, 1);
+      r.tX = this.t;
+      tr.stopAlight++;
+    }
+
+    /** Everyone still due to get off does so at once. */
+    alightAll(tr) {
+      while (tr.toAlight.length) this.alightOne(tr, tr.toAlight.shift());
+    }
+
+    /** One rider gets on (the caller has checked there is room). */
+    boardOne(tr, r) {
+      r.tB = this.t;
+      r.train = tr.id;
+      tr.riders.push(r);
+      tr.stopBoard++;
+    }
+
+    /** The waiting riders on the platform side this standing train serves. */
+    platformQueue(tr) {
+      return this.stations[this.stationOf(tr.stopP)].queue[this.dirOf(tr.stopP)];
     }
 
     /**
@@ -456,23 +651,19 @@
      */
     arrive(tr) {
       const { SEG } = this.line;
-      const cd = this.cfg.dwell;
       const p = Math.round(tr.s) % this.line.L;
       const k = this.stationOf(p);
       const terminal = p === 0 || p === SEG;
       tr.stopP = p;
       tr.arrivedAt = this.t;
 
-      // Alight: riders whose destination is here (everyone at a terminal).
-      const stay = [];
-      let alight = 0;
-      for (const r of tr.riders) {
-        if (terminal || r.d === k) { r.tX = this.t; alight++; } else stay.push(r);
-      }
-      tr.riders = stay;
-      const board = this.board(tr);
-      tr.lastAlight = alight;
-      tr.lastBoard = board;
+      // Riders whose destination is this station (everyone, at a
+      // terminal) queue up to get off. They leave gradually during the dwell.
+      tr.toAlight = tr.riders.filter((r) => terminal || r.d === k);
+      tr.doorT = 0;
+      tr.flow = 0;
+      tr.closeLeft = this.cfg.dwell.closeTime;
+      tr.stopBoard = tr.stopAlight = 0;
 
       if (terminal) {
         // Turn around and wait for the next scheduled departure, but never
@@ -480,15 +671,14 @@
         tr.mode = 'layover';
         tr.baseDepAt = Math.max(this.t + this.cfg.timetable.minLayover, this.scheduledDeparture(tr, p));
         tr.depAt = tr.baseDepAt + tr.pendingHold;
-        tr.holdTotal = tr.pendingHold;
-        tr.holdLeft = tr.pendingHold;
       } else {
         tr.mode = 'dwell';
-        tr.natTotal = tr.natLeft = Math.min(cd.max, cd.base + alight * cd.perAlight + board * cd.perBoard);
-        tr.holdTotal = tr.holdLeft = tr.pendingHold;
+        tr.holdLeft = tr.pendingHold;
       }
+      tr.holdTotal = tr.pendingHold;
       tr.pendingHold = 0;
-      this.emit('arrive', { train: tr.id, station: k, dir: this.dirOf(p), alight, board, load: tr.riders.length, late: Math.round(this.lateness(tr)) });
+      this.emit('arrive', { train: tr.id, station: k, dir: this.dirOf(p), load: tr.riders.length, toAlight: tr.toAlight.length,
+        waiting: this.platformQueue(tr).length, late: Math.round(this.lateness(tr)) });
     }
 
     /**
@@ -503,34 +693,20 @@
       return T;
     }
 
-    /** Board as many waiting riders as fit. Returns how many got on. */
-    board(tr) {
-      const st = this.stations[this.stationOf(tr.stopP)];
-      const q = st.queue[this.dirOf(tr.stopP)];
-      const cap = this.cfg.trains.capacity;
-      let n = 0;
-      while (q.length && tr.riders.length < cap) {
-        const r = q.shift();
-        r.tB = this.t;
-        r.train = tr.id;
-        tr.riders.push(r);
-        n++;
-      }
-      return n;
-    }
-
     /** Close the doors and go. Records the dwell for the info panels. */
     depart(tr) {
       const k = this.stationOf(tr.stopP);
       const dwell = this.t - tr.arrivedAt;
       const keep = this.cfg.dwell.historySize;
-      const rec = { t: this.t, train: tr.id, station: k, dwell, held: tr.holdTotal };
+      const rec = { t: this.t, train: tr.id, station: k, dwell, held: tr.holdTotal, on: tr.stopBoard, off: tr.stopAlight };
       tr.dwellHist.unshift(rec); tr.dwellHist.length = Math.min(tr.dwellHist.length, keep);
       const st = this.stations[k];
       st.dwellHist.unshift(rec); st.dwellHist.length = Math.min(st.dwellHist.length, keep);
+      this.emit('depart', { train: tr.id, station: k, dir: this.dirOf(tr.stopP), dwell: Math.round(dwell * 10) / 10,
+        on: tr.stopBoard, off: tr.stopAlight, load: tr.riders.length, held: tr.holdTotal });
       tr.mode = 'run';
-      tr.natLeft = tr.holdLeft = tr.holdTotal = 0;
-      this.emit('depart', { train: tr.id, station: k, dir: this.dirOf(tr.stopP), dwell: Math.round(dwell), load: tr.riders.length });
+      tr.holdLeft = tr.holdTotal = 0;
+      tr.flow = 0;
     }
 
     // ---------------------------------------------------------------
@@ -563,6 +739,7 @@
     /** "at Canal" or "between Canal and Dock St", for radio messages. */
     describeWhere(tr) {
       const names = this.line.names;
+      if (tr.mode === 'depot') return 'in the depot';
       if (tr.mode !== 'run' || Math.abs(tr.s - Math.round(tr.s)) < 1e-6) return 'at ' + names[this.stationOf(Math.round(tr.s) % this.line.L)];
       const a = this.stationOf(Math.floor(tr.s)), b = this.stationOf(Math.floor(tr.s) + 1);
       return 'between ' + names[a] + ' and ' + names[b];
@@ -611,7 +788,7 @@
     /** Hold a train: now if it is standing at a stop, else at its next stop. */
     holdTrain(tr, amount) {
       if (tr.mode === 'dwell') { tr.holdLeft += amount; tr.holdTotal += amount; }
-      else if (tr.mode === 'layover') { tr.depAt += amount; tr.holdTotal += amount; tr.holdLeft = tr.depAt - Math.max(this.t, tr.baseDepAt); }
+      else if (tr.mode === 'layover' || tr.mode === 'depot') { tr.depAt += amount; tr.holdTotal += amount; tr.holdLeft = tr.depAt - Math.max(this.t, tr.baseDepAt); }
       else tr.pendingHold += amount;
     }
 
@@ -620,7 +797,7 @@
       tr.pendingHold = 0;
       tr.holdLeft = 0;
       tr.holdTotal = 0;
-      if (tr.mode === 'layover') tr.depAt = tr.baseDepAt;
+      if (tr.mode === 'layover' || tr.mode === 'depot') tr.depAt = tr.baseDepAt;
     }
 
     /** Hard mode: ask staff at station k how busy it is (answer comes later). */
@@ -684,6 +861,57 @@
       };
     }
 
+    /**
+     * Sanity checks on the whole state. Returns a list of problems (empty
+     * when all is well). Runs every cfg.ui.checkEvery game seconds and in
+     * the test suite. Checks:
+     *  - no train carries more than its capacity
+     *  - every rider is in exactly one place: not yet arrived, waiting on
+     *    the right platform, on exactly one train, or done
+     *  - rider times are in order (arrive <= board <= alight <= now)
+     *  - riders still to get off are actually on that train
+     *  - trains keep their order and safe spacing on the line
+     */
+    validate() {
+      const bad = [], cap = this.cfg.trains.capacity, t = this.t + 1e-6;
+      const where = new Map(); // rider id -> place
+      const place = (r, p) => { if (where.has(r.id)) bad.push('rider ' + r.id + ' is both ' + where.get(r.id) + ' and ' + p); where.set(r.id, p); };
+      for (const tr of this.trains) {
+        if (tr.riders.length > cap) bad.push('train ' + tr.id + ' carries ' + tr.riders.length + ' > capacity ' + cap);
+        if (tr.mode === 'depot' && tr.riders.length) bad.push('train ' + tr.id + ' has riders in the depot');
+        for (const r of tr.riders) {
+          place(r, 'on train ' + tr.id);
+          if (r.tB === null || r.tX !== null || r.train !== tr.id) bad.push('rider ' + r.id + ' on train ' + tr.id + ' has bad times/train');
+          if (r.tB < r.tA - 1e-6) bad.push('rider ' + r.id + ' boarded before arriving');
+        }
+        for (const r of tr.toAlight) if (!tr.riders.includes(r)) bad.push('train ' + tr.id + ' waits for rider ' + r.id + ' who is not on board');
+        if (tr.s < 0 || tr.s >= this.line.L) bad.push('train ' + tr.id + ' off the line at s=' + tr.s);
+      }
+      for (const st of this.stations) {
+        st.queue.forEach((q, dir) => q.forEach((r) => {
+          place(r, 'waiting at ' + st.name);
+          if (r.o !== st.k || r.dir !== dir || r.tB !== null || r.tA > t) bad.push('rider ' + r.id + ' waiting in the wrong place or state');
+        }));
+      }
+      for (let i = 0; i < this.riders.length; i++) {
+        const r = this.riders[i];
+        if (i >= this.nextRider) { if (r.tB !== null) bad.push('rider ' + r.id + ' boarded before appearing'); continue; }
+        if (r.tX !== null) {
+          place(r, 'done');
+          if (r.tB === null || r.tX < r.tB - 1e-6 || r.tX > t) bad.push('rider ' + r.id + ' has bad alight time');
+        }
+        if (!where.has(r.id)) bad.push('rider ' + r.id + ' is lost');
+      }
+      const ord = this.order();
+      if (ord.length > 1) {
+        for (const tr of ord) {
+          const g = this.gapDist(tr, this.leader(tr, ord));
+          if (g < this.cfg.trains.minGapSeconds - 1e-6) bad.push('train ' + tr.id + ' is too close to the train ahead (' + g.toFixed(2) + ' s)');
+        }
+      }
+      return bad;
+    }
+
     /** True once the scored shift is over. */
     get done() { return this.t >= this.cfg.shift.length - 1e-9; }
 
@@ -697,6 +925,8 @@
         config: this.cfg,
         line: { names: this.line.names, runs: this.line.runs, busy: [...this.line.busy], cameras: [...this.line.cameras], cycle: this.line.C, headway: this.line.H },
         metrics: this.metrics(),
+        dwellFormula: String(this.cfg.dwell.riderSeconds),
+        problems: this.problems,
         riderFields: ['id', 'origin', 'dest', 'tArrive', 'tBoard', 'tAlight', 'train'],
         riders: this.riders.slice(0, this.nextRider).map((r) => [r.id, r.o, r.d, round2(r.tA), round2(r.tB), round2(r.tX), r.train]),
         events: this.log,
@@ -714,6 +944,6 @@
   const round2 = (v) => (v === null ? null : Math.round(v * 100) / 100);
 
   MD.Sim = Sim;
-  MD.util = { makeRng, md, fmt, shuffle };
-  if (typeof module !== 'undefined') module.exports = { Sim, makeRng, md, fmt };
+  MD.util = { makeRng, md, fmt, shuffle, deepMerge, ramp };
+  if (typeof module !== 'undefined') module.exports = { Sim, makeRng, md, fmt, deepMerge, ramp };
 })(typeof window !== 'undefined' ? window : globalThis);

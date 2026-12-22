@@ -21,6 +21,7 @@
     sim: null,              // the running MD.Sim
     level: LEVELS[0],
     hard: false,
+    boxMode: false,         // touch screens: next drag on the map draws a selection box
     baseline: null,         // metrics of the same level with no commands
     paused: true,
     speedIdx: CONFIG.ui.defaultSpeed,
@@ -100,7 +101,7 @@
     if (sim && !ui.paused && !ui.ended) {
       let budget = realDt * CONFIG.ui.speeds[ui.speedIdx];
       // Never run past the end of the shift.
-      budget = Math.min(budget, CONFIG.shift.length - sim.t);
+      budget = Math.min(budget, sim.cfg.shift.length - sim.t);
       const before = sim.radio.length;
       sim.advance(budget);
       // Auto-pause when an incident is reported so the player can react.
@@ -121,8 +122,9 @@
   // Header numbers and panels
   // ===================================================================
 
+  /** Wall-clock time for game time t (the level may start at another hour). */
   function clock(t) {
-    const s = Math.round(CONFIG.shift.clockStart + t);
+    const s = Math.round(ui.sim.cfg.shift.clockStart + t);
     return [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60].map((v) => String(v).padStart(2, '0')).join(':');
   }
 
@@ -130,10 +132,27 @@
     const sim = ui.sim, m = sim.metrics();
     const ord = sim.order();
     $('kClock').textContent = clock(sim.t);
-    $('kLeft').textContent = fmt(CONFIG.shift.length - sim.t);
+    $('kLeft').textContent = fmt(sim.cfg.shift.length - sim.t);
     $('kWait').textContent = fmt(m.avgWait);
-    $('kGap').textContent = fmt(Math.max(...sim.trains.map((tr) => sim.gapAhead(tr, ord))));
+    // A gap only means something once two trains are out.
+    const pairs = sim.gapPairs(ord);
+    $('kGap').textContent = pairs.length ? fmt(Math.max(...pairs.map((p) => p.gap))) : '–';
     $('kRiders').textContent = ui.hard ? '?' : m.waitingNow;
+    updateDepot();
+    // Self-check status (see Sim.validate). Should always say OK.
+    const chk = $('checks');
+    chk.textContent = sim.problems.length ? 'Self-check: ' + sim.problems.length + ' problem(s), see console' : 'Self-check: OK';
+    chk.classList.toggle('bad', sim.problems.length > 0);
+  }
+
+  /** "Depot" strip: trains not yet out, with their departure times. */
+  function updateDepot() {
+    const sim = ui.sim, el = $('depot');
+    const waiting = sim.trains.filter((tr) => tr.mode === 'depot').sort((a, b) => a.depAt - b.depAt);
+    el.hidden = !waiting.length;
+    if (!waiting.length) return;
+    const html = '<b>Depot</b> ' + waiting.map((tr) => '<span class="chip">Train ' + tr.id + ' <span class="muted">leaves ' + clock(tr.depAt).slice(0, 5) + '</span></span>').join('');
+    if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
   }
 
   /** Append any new radio messages (newest on top). */
@@ -152,26 +171,34 @@
   /** Info panel: details and recent dwells for the focused train or station. */
   function renderInfo() {
     const sim = ui.sim, el = $('info');
-    if (!sim || !ui.focus) { $('infoTitle').textContent = 'Info'; return; }
+    if (!sim || !ui.focus) {
+      $('infoTitle').textContent = 'Info';
+      el.innerHTML = '<p class="muted">Tap a train or a station to see its recent dwells.</p>';
+      return;
+    }
     const names = sim.line.names;
     const dwellRows = (hist, showTrain) =>
       hist.length
-        ? '<table><tr><th>Time</th><th>' + (showTrain ? 'Train' : 'Station') + '</th><th>Dwell</th><th>Held</th></tr>' +
+        ? '<table><tr><th>Left at</th><th>' + (showTrain ? 'Train' : 'Station') + '</th><th>Off</th><th>On</th><th>Dwell</th><th>Held</th></tr>' +
           hist.map((d) => '<tr><td>' + clock(d.t).slice(0, 5) + '</td><td>' + (showTrain ? d.train : names[d.station]) +
-            '</td><td>' + fmt(d.dwell) + '</td><td>' + (d.held ? fmt(d.held) : '') + '</td></tr>').join('') + '</table>'
+            '</td><td>' + d.off + '</td><td>' + d.on + '</td><td>' + fmt(d.dwell) + '</td><td>' + (d.held ? fmt(d.held) : '') + '</td></tr>').join('') + '</table>'
         : '<p class="muted">No departures yet.</p>';
 
     if (ui.focus.type === 'train') {
       const tr = sim.trains[ui.focus.id - 1];
       const late = sim.lateness(tr);
       const dir = sim.dirOf(tr.s) === 0 ? 'eastbound' : 'westbound';
-      const where = tr.mode === 'run' ? 'running ' + sim.describeWhere(tr).replace('at ', 'near ') : (tr.mode === 'layover' ? 'turning around at ' : 'at ') + names[sim.stationOf(tr.stopP)];
       $('infoTitle').textContent = 'Train ' + tr.id;
+      if (tr.mode === 'depot') {
+        el.innerHTML = '<p>In the depot. Leaves ' + names[0] + ' at ' + clock(tr.depAt).slice(0, 5) + '.</p>';
+        return;
+      }
+      const where = tr.mode === 'run' ? 'running ' + sim.describeWhere(tr).replace('at ', 'near ') : (tr.mode === 'layover' ? 'turning around at ' : 'at ') + names[sim.stationOf(tr.stopP)];
       el.innerHTML =
         '<p>' + dir + ', ' + where + '.<br>' +
-        'On board <b>' + tr.riders.length + '</b> / ' + CONFIG.trains.capacity + '. ' +
+        'On board <b>' + tr.riders.length + '</b> of ' + sim.cfg.trains.capacity + '. ' +
         (Math.abs(late) < 15 ? 'On time.' : late > 0 ? '<b>' + fmt(late) + '</b> late.' : fmt(-late) + ' early.') +
-        (tr.mode !== 'run' ? ' Last stop: ' + tr.lastAlight + ' off, ' + tr.lastBoard + ' on.' : '') + '</p>' +
+        (tr.mode !== 'run' ? '<br>This stop so far: ' + tr.stopAlight + ' off, ' + tr.stopBoard + ' on' + (tr.toAlight.length ? ', ' + tr.toAlight.length + ' still getting off' : '') + '.' : '') + '</p>' +
         dwellRows(tr.dwellHist, false);
     } else {
       const st = sim.stations[ui.focus.id];
@@ -194,7 +221,9 @@
     const bar = $('cmd');
     if (!ui.selected.size) {
       bar.classList.remove('active');
-      bar.innerHTML = '<span class="hint">Tap trains to select them (tap again to drop one), or drag a box around several.</span>';
+      const touch = document.documentElement.classList.contains('touch');
+      bar.innerHTML = '<span class="hint">Tap trains to select them (tap again to drop one), or ' +
+        (touch ? 'press Box select and drag over several.' : 'drag a box around several.') + '</span>';
       return;
     }
     const ids = [...ui.selected].sort((a, b) => a - b);
@@ -275,11 +304,15 @@
       (Math.abs(p.x - h.x) <= 22 && (p.y < 120 || p.y > 262)));
   }
 
+  // On touch screens the map scrolls with the page like anything else, and
+  // a drag only draws a selection box after you switch on "Box select".
+  // With a mouse, dragging always draws a box.
   canvas.addEventListener('pointerdown', (e) => {
     if (!ui.sim) return;
-    canvas.setPointerCapture(e.pointerId);
+    const touch = e.pointerType !== 'mouse';
+    if (!touch || ui.boxMode) { try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* pointer already gone */ } }
     const p = renderer.toMap(e);
-    drag = { x0: p.x, y0: p.y, moved: false, add: e.shiftKey || e.metaKey || e.ctrlKey, touch: e.pointerType !== 'mouse' };
+    drag = { x0: p.x, y0: p.y, moved: false, add: e.shiftKey || e.metaKey || e.ctrlKey || (touch && ui.boxMode), touch, box: !touch || ui.boxMode };
   });
 
   canvas.addEventListener('pointermove', (e) => {
@@ -291,7 +324,7 @@
     }
     const p = renderer.toMap(e);
     if (Math.hypot(p.x - drag.x0, p.y - drag.y0) > 6) drag.moved = true;
-    if (drag.moved) ui.box = { x: Math.min(drag.x0, p.x), y: Math.min(drag.y0, p.y), w: Math.abs(p.x - drag.x0), h: Math.abs(p.y - drag.y0) };
+    if (drag.moved && drag.box) ui.box = { x: Math.min(drag.x0, p.x), y: Math.min(drag.y0, p.y), w: Math.abs(p.x - drag.x0), h: Math.abs(p.y - drag.y0) };
   });
 
   canvas.addEventListener('pointerup', (e) => {
@@ -305,7 +338,8 @@
         if (h.x >= b.x && h.x <= b.x + b.w && h.y >= b.y && h.y <= b.y + b.h) ui.selected.add(h.id);
       }
       buildCommandBar();
-    } else {
+      if (drag.touch) setBoxMode(false); // one box per press of the button
+    } else if (!drag.moved) {
       onTap(p, drag.touch);
     }
     ui.box = null;
@@ -340,6 +374,15 @@
     }
     clearSelection(); // tap on empty map
   }
+
+  /** Touch screens: toggle whether dragging on the map draws a box. */
+  function setBoxMode(on) {
+    ui.boxMode = on;
+    canvas.classList.toggle('boxing', on);
+    $('boxBtn').classList.toggle('on', on);
+    $('boxBtn').textContent = on ? 'Drag on the map…' : 'Box select';
+  }
+  $('boxBtn').onclick = () => setBoxMode(!ui.boxMode);
 
   // ===================================================================
   // Keyboard
@@ -431,5 +474,5 @@
   requestAnimationFrame(loop);
 
   // Exposed for debugging in the browser console: MD.game.ui.sim etc.
-  MD.game = { ui, newGame };
+  MD.game = { ui, newGame, renderer, clock };
 })();
