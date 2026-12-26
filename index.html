@@ -137,6 +137,15 @@
   #est td.bad { color: var(--bad); font-weight: 700; } #est td.good { color: var(--ok); font-weight: 700; }
   #est .seg { display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 8px; } #est .seg button { min-height: 34px; font-size: 14px; }
   #est .note { color: var(--mute); font-size: 12px; margin: 6px 0 0; }
+  /* Phones held upright: long station names and column titles wrap, so the
+     whole table fits and "Gap behind" needs no sideways scroll. */
+  @media (max-width: 700px) and (orientation: portrait) {
+    #est th, #est td:first-child { white-space: normal; }
+    #est th, #est td { padding: 4px 3px; }
+    #est table { font-size: 13px; }
+  }
+  /* Very narrow phones: "now → after" may break onto two lines as well. */
+  @media (max-width: 350px) { #est td { white-space: normal; } }
   #histCard { margin-top: 12px; } .histHead { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .histHead button { min-height: 34px; min-width: 40px; padding: 0 10px; }
   #hist td.busy { font-weight: 700; } #hist tr.now td { background: color-mix(in srgb, var(--you) 8%, transparent); }

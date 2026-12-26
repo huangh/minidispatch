@@ -468,3 +468,17 @@ test('estimate: departure times are close to what really happens (median within 
   errs.sort((a, b) => a - b);
   assert.ok(errs[errs.length >> 1] < 30, `median error ${errs[errs.length >> 1]}`);
 });
+
+test('a tick that ends a hair before a stop counts as arriving, never as already past it', () => {
+  // Rounding used to leave a gap: close enough to be taken for "past the
+  // stop", but not close enough to arrive. The train then ran through.
+  for (const short of [1e-10, 5e-9, 3e-8, 9e-8, 5e-7]) {
+    const sim = new Sim(CONFIG, LEVELS[1], {});
+    const tr = sim.active().find((t) => t.mode === 'run');
+    const stop = Math.floor(tr.s) + 1, run = sim.line.R(stop - 1);
+    tr.s = stop - (DT + short) / run; // one tick takes it to `short` seconds before the stop
+    sim.step(DT);
+    assert.notEqual(tr.mode, 'run', `ran through the stop from ${short} s short`);
+    assert.equal(tr.stopP, stop % sim.line.L);
+  }
+});

@@ -35,6 +35,7 @@
     box: null,              // drag-select rectangle in map units
     radioSeen: 0,           // how many radio messages are already on screen
     ended: false,
+    carry: 0,               // game seconds owed to the sim, always less than one tick (see loop)
     now: 0,                 // performance.now() of the current frame (animations)
   };
   const renderer = new Renderer($('map'));
@@ -76,6 +77,7 @@
     ui.histBand = null;
     ui.radioSeen = 0;
     ui.ended = false;
+    ui.carry = 0;
     $('radio').innerHTML = '';
     $('title').textContent = 'Level ' + level.id + ': ' + level.name + (hard ? ' (hard)' : '');
     $('start').classList.remove('show');
@@ -128,11 +130,16 @@
     ui.now = now;
     const sim = ui.sim;
     if (sim && !ui.paused && !ui.ended) {
-      let budget = realDt * CONFIG.ui.speeds[ui.speedIdx];
-      // Never run past the end of the shift.
-      budget = Math.min(budget, sim.cfg.shift.length - sim.t);
+      // Only whole ticks reach the sim; the rest waits for a later frame.
+      // The do-nothing run uses whole ticks too, so the same orders give the
+      // same result on any screen, at any speed, and the comparison is fair.
+      const tick = sim.cfg.ui.simStep;
+      ui.carry += realDt * CONFIG.ui.speeds[ui.speedIdx];
+      const ticks = Math.floor(ui.carry / tick);
+      ui.carry -= ticks * tick;
       const before = sim.radio.length;
-      sim.advance(budget);
+      // Never run past the end of the shift.
+      sim.advance(Math.min(ticks * tick, sim.cfg.shift.length - sim.t));
       // Auto-pause when an incident is reported so the player can react.
       if (CONFIG.ui.autoPauseOnIncident && sim.radio.slice(before).some((m) => m.kind === 'bad')) setPaused(true);
       if (sim.done) endGame();
