@@ -11,7 +11,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const CONFIG = require('../config/game.config.js');
 const LEVELS = require('../config/levels.config.js');
-const { Sim, deepMerge, ramp } = require('../src/sim.js');
+const { Sim, deepMerge, ramp, makeRng } = require('../src/sim.js');
 
 const DT = CONFIG.ui.simStep;
 
@@ -202,6 +202,49 @@ test('early-morning level: no false giant gap while trains are still in the depo
   }
   // once everyone is out, every train has a train ahead again
   assert.equal(sim.gapPairs().length, CONFIG.trains.count);
+});
+
+test('yard: every station works as the yard; middle yards send trains both ways; start-up gaps are not scored', () => {
+  const base = LEVELS.find((l) => l.startEmpty);
+  const calm = { ...base, events: [] }; // no breakdown, so every gap is the timetable's
+  const N = cfgFor(base).line.stations;
+  for (let y = 0; y < N; y++) {
+    const sim = new Sim(CONFIG, calm, { yard: y });
+    assert.equal(sim.yard, y);
+    while (sim.trains.some((t) => t.mode === 'depot')) {
+      sim.step(DT);
+      for (const p of sim.gapPairs()) assert.ok(p.gap < sim.line.H * 2, `yard ${y}: gap ${p.gap} at t=${sim.t}`);
+    }
+    runToEnd(sim);
+    assert.deepEqual(sim.problems, [], `yard ${y} self-check`);
+    const deploys = sim.log.filter((e) => e.type === 'deploy');
+    assert.equal(deploys.length, CONFIG.trains.count);
+    const dirs = new Set(sim.trains.map((t) => sim.dirOf(t.entryS)));
+    const stations = new Set(sim.trains.map((t) => sim.stationOf(t.entryS)));
+    assert.deepEqual([...stations], [y], `yard ${y}: trains enter at the yard`);
+    assert.equal(dirs.size, y === 0 || y === N - 1 ? 1 : 2, `yard ${y}: directions`);
+    const first = sim.log.filter((e) => e.type === 'depart' && e.station === y)[0];
+    assert.ok(Math.abs(first.t - sim.cfg.depot.firstDeparture) <= 1, `yard ${y}: first out at ${first.t}`);
+    assert.deepEqual(sim.trains.map((t) => t.id), sim.trains.map((_, i) => i + 1));
+    for (let i = 1; i < sim.trains.length; i++) assert.ok(sim.trains[i].firstDep >= sim.trains[i - 1].firstDep, 'numbered in leaving order');
+    // with no incident, no scored gap should be much over the timetable headway
+    const worst = Math.max(...sim.headways.map((h) => h.hw));
+    assert.ok(worst < sim.line.H * 1.5, `yard ${y}: worst scored gap ${worst} vs headway ${sim.line.H}`);
+    assert.ok(sim.metrics().stars === 3, `yard ${y}: a calm day earns 3 stars`);
+  }
+});
+
+test('yard: fixed by level or config, otherwise random (mostly the ends)', () => {
+  const base = LEVELS.find((l) => l.startEmpty);
+  const N = cfgFor(base).line.stations;
+  assert.equal(Sim.pickYard(CONFIG, { ...base, yard: 3 }, Math.random), 3);
+  assert.equal(Sim.pickYard(CONFIG, { ...base, config: { ...base.config, depot: { yard: 5 } } }, Math.random), 5);
+  assert.equal(new Sim(CONFIG, { ...base, yard: 4 }, {}).yard, 4);
+  let ends = 0; const seen = new Set();
+  const rng = makeRng(99);
+  for (let i = 0; i < 2000; i++) { const y = Sim.pickYard(CONFIG, base, rng); seen.add(y); if (y === 0 || y === N - 1) ends++; }
+  assert.equal(seen.size, N, 'every station can be the yard');
+  assert.ok(Math.abs(ends / 2000 - CONFIG.depot.endChance) < 0.05, `ends ${ends / 2000}`);
 });
 
 test('demand ramp scales arrivals (quiet start, busier end)', () => {

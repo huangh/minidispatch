@@ -46,10 +46,13 @@
   function newGame(level, hard) {
     ui.level = level;
     ui.hard = hard;
-    ui.sim = new Sim(CONFIG, level, { hard });
-    // The baseline is the exact same level, played with no commands. It is
-    // cheap (well under a second) because the sim has no drawing.
-    ui.baseline = Sim.runDoNothing(CONFIG, level);
+    // Yard for this game: the level's or config's if set, otherwise a
+    // fresh random pick each game (usually an end, sometimes the middle).
+    const yard = Sim.pickYard(CONFIG, level, Math.random);
+    ui.sim = new Sim(CONFIG, level, { hard, yard });
+    // The baseline is the exact same level (same yard), played with no
+    // commands. It is cheap (well under a second) because the sim has no drawing.
+    ui.baseline = Sim.runDoNothing(CONFIG, level, { yard });
     ui.selected.clear();
     ui.focus = null;
     ui.histBand = null;
@@ -229,7 +232,9 @@
     const waiting = sim.trains.filter((tr) => tr.mode === 'depot').sort((a, b) => a.depAt - b.depAt);
     el.hidden = !waiting.length;
     if (!waiting.length) return;
-    const html = '<b>Depot</b> ' + waiting.map((tr) => '<span class="chip">Train ' + tr.id + ' <span class="muted">leaves ' + clock(tr.depAt).slice(0, 5) + '</span></span>').join('');
+    const both = sim.yard > 0 && sim.yard < sim.line.N - 1; // middle yard: say which way each goes
+    const html = '<b>Yard: ' + sim.line.names[sim.yard] + '</b> ' + waiting.map((tr) => '<span class="chip">Train ' + tr.id + ' <span class="muted">leaves ' +
+      clock(tr.depAt).slice(0, 5) + (both ? (sim.dirOf(tr.entryS) === 0 ? ' east →' : ' ← west') : '') + '</span></span>').join('');
     if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
   }
 
@@ -268,10 +273,10 @@
       const dir = sim.dirOf(tr.s) === 0 ? 'eastbound' : 'westbound';
       $('infoTitle').textContent = 'Train ' + tr.id;
       if (tr.mode === 'depot') {
-        el.innerHTML = '<p>In the depot. Leaves ' + names[0] + ' at ' + clock(tr.depAt).slice(0, 5) + '.</p>';
+        el.innerHTML = '<p>In the yard. Leaves ' + names[sim.stationOf(tr.entryS)] + ' ' + (sim.dirOf(tr.entryS) === 0 ? 'eastbound' : 'westbound') + ' at ' + clock(tr.depAt).slice(0, 5) + '.</p>';
         return;
       }
-      const where = tr.mode === 'run' ? 'running ' + sim.describeWhere(tr).replace('at ', 'near ') : (tr.mode === 'layover' ? 'turning around at ' : 'at ') + names[sim.stationOf(tr.stopP)];
+      const where = tr.mode === 'run' ? 'running ' + sim.describeWhere(tr).replace('at ', 'near ') : (tr.mode === 'layover' ? (sim.atTerminal(tr) ? 'turning around at ' : 'starting service at ') : 'at ') + names[sim.stationOf(tr.stopP)];
       el.innerHTML =
         '<p>' + dir + ', ' + where + '.<br>' +
         'On board <b>' + tr.riders.length + '</b> of ' + sim.cfg.trains.capacity + '. ' +
@@ -306,7 +311,7 @@
     if (tr.skipLeft > 0) out.push('Purple "express" tag: will run through the next ' + tr.skipLeft + ' station' + (tr.skipLeft === 1 ? '' : 's') + ' without stopping.');
     if (tr.mode === 'run' && tr.atSignal) out.push('Red "signal" tag: stopped on the track because train ' + (ahead ? ahead.id : '?') + ' ahead is too close. It moves again when that train does.');
     if (tr.mode === 'dwell' && !tr.holdTotal) out.push('Grey tag: how long the doors have been open. Every rider getting on or off adds time, more on a full train or a packed platform.');
-    if (tr.mode === 'layover') out.push('"dep" tag: time until it leaves the terminal on its next scheduled trip.');
+    if (tr.mode === 'layover') out.push('"dep" tag: time until it leaves on its next scheduled trip.');
     if (ui.selected.has(tr.id)) out.push('Blue dashed outline: selected. Orders go to selected trains only.');
     return out;
   }

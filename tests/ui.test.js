@@ -254,8 +254,24 @@ async function run(name, ctxOpts, touch) {
   await page.waitForFunction(() => MD.game.ui.ended, null, { timeout: 10000 });
   await page.screenshot({ path: `${OUT}/${name}-4-end.png` });
 
-  // A busy level (with a breakdown) for crowded trains and platforms.
+  // Level 1 with the yard in the middle: trains go out both ways.
   await page.click('#toMenu');
+  await page.evaluate(() => { MD.game.newGame({ ...MD.LEVELS[0], yard: 3 }, false); MD.game.ui.paused || document.getElementById('pause').click(); });
+  const yardInfo = await page.evaluate(() => { const s = MD.game.ui.sim; return { yard: s.yard, name: s.line.names[3], strip: document.getElementById('depot').textContent }; });
+  check(yardInfo.yard === 3, `[${name}] level yard setting ignored (${yardInfo.yard})`);
+  let strip = '';
+  for (const [i, t] of [150, 520].entries()) {
+    await jumpTo(page, t);
+    await compare(page, name + ' yard');
+    if (i === 0) strip = await page.evaluate(() => document.getElementById('depot').textContent);
+    await page.screenshot({ path: `${OUT}/${name}-4b-yard-${i + 1}-t${t}.png`, fullPage: true });
+  }
+  check(strip.includes('Yard: ' + yardInfo.name) && strip.includes('east') && strip.includes('west'), `[${name}] yard strip should name the yard and both directions: ${strip}`);
+  const dirs = await page.evaluate(() => { const s = MD.game.ui.sim; return [...new Set(s.active().map((t) => s.dirOf(t.s)))].length; });
+  check(dirs === 2, `[${name}] middle yard should have trains out both ways by 8:40, had ${dirs} direction(s)`);
+
+  // A busy level (with a breakdown) for crowded trains and platforms.
+  await page.click('#menu');
   await page.click('button[data-lv="3"]');
   await page.click('#go');
   await page.evaluate(() => MD.game.ui.paused || document.getElementById('pause').click());

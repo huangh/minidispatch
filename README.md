@@ -8,8 +8,9 @@ up, riders wait. You hold trains at stations to space them out again.
 Open `index.html` in a browser. That's it: no install, no build, no server.
 Everything runs client side.
 
-- Start with **level 1, First trains**: an early morning where trains leave the depot one at a time
-  (the strip under the map shows when). Levels 2-4 are busier scenarios.
+- Start with **level 1, First trains**: an early morning where trains leave the yard one at a time
+  (the strip under the map shows when). The yard moves each game: usually an end of the line,
+  sometimes a middle stop, which sends trains out both ways. Levels 2-4 are busier scenarios.
 - **Tap a train** to select it (tap again to drop it), or **drag a box** around several
   (on a phone: press **Box select** first, so the page still scrolls normally).
 - A tap selects only that train; shift-click (or Box select) for several. Orders go to selected trains only.
@@ -36,6 +37,7 @@ Everything runs client side.
 | Dwell time formula: seconds per rider getting on/off, from train and platform crowding | `dwell.riderSeconds` in `config/game.config.js` |
 | Levels: events (breakdowns, crowd surges), empty start from the depot, demand ramp, per-level config overrides | `config/levels.config.js` |
 | Player commands (labels, keys, hold vs release, same vs cascade) | `commands` in `config/game.config.js` |
+| Yard: fixed station or random (and how often it's at an end) | `depot.yard`, `depot.endChance` in `game.config.js`; `yard` in a level |
 | Star limits (longest gap as a multiple of the timetable headway) | `score.headwayTiers`, per level in `levels.config.js` |
 | Made-up history (band length, days, noise) and per-level overrides | `history` in `game.config.js`, `history.overrides` in a level |
 | Estimate table (stops shown, assumptions) | `forecast` in `game.config.js` |

@@ -49,6 +49,11 @@
     depot: {
       firstDeparture: 60, // on depot levels, train 1 leaves the west terminal this long after the shift starts (s)
       appearBefore: 60,   // a train comes out of the depot onto the platform this long before its departure (s)
+      // Where the yard is. A station index (0 = west end) fixes it for every
+      // game; null = pick a new one each game. A level can set its own with
+      // `yard: <index>` (or config.depot.yard).
+      yard: null,
+      endChance: 0.7,     // random yards: chance it is at one of the two ends; otherwise any middle stop
     },
     timetable: {
       scheduledDwell: 28, // dwell the timetable assumes at intermediate stations (s)

@@ -19,8 +19,12 @@
  *
  * Optional level fields:
  *   startEmpty  true = no trains on the line at t = 0. They leave the depot
- *               at the west terminal one at a time, each on its first
- *               scheduled departure (shown in the "Depot" strip).
+ *               at the yard one at a time, each on its first scheduled
+ *               departure from there (shown in the "Depot" strip).
+ *   yard        station index of the yard (0 = west end). Leave it out for a
+ *               random yard each game: usually an end, sometimes a middle
+ *               stop, which sends trains out both ways.
+ *               See depot.yard / depot.endChance in game.config.js.
  *   demandRamp  [[t, multiplier], ...] scales rider demand over the shift,
  *               linear between points (e.g. a quiet start that builds up).
  *   config      partial copy of game.config.js; anything here overrides the
@@ -42,7 +46,7 @@
       demandRamp: [[0, 0.25], [20 * 60, 0.6], [45 * 60, 1.0]],
       config: { shift: { clockStart: 5 * 3600 + 30 * 60, warmup: 0 } },
       events: [
-        { type: 'breakdown', at: 32 * 60, train: 2, duration: 3 * 60, revealAfter: 60,
+        { type: 'breakdown', at: 32 * 60, train: 1, duration: 3 * 60, revealAfter: 60,
           cause: 'Door fault', estimateError: 0.3 },
       ],
     },

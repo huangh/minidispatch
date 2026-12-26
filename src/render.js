@@ -139,6 +139,11 @@
         g.font = (focus ? '700 ' : '500 ') + '14px Jost, system-ui, sans-serif';
         g.fillStyle = focus ? c.you : c.ink; g.textAlign = 'center'; g.textBaseline = 'middle';
         g.fillText(st.name, x, 22);
+        // Yard marker on levels that start with every train in the depot.
+        if (sim.level.startEmpty && st.k === sim.yard) {
+          g.font = '600 10px Jost, system-ui, sans-serif'; g.fillStyle = c.mute;
+          g.fillText('▲ YARD', x, 40);
+        }
 
         // Ring.
         g.beginPath(); g.arc(x, LY, terminal ? 11 : 9, 0, Math.PI * 2);
@@ -221,7 +226,7 @@
     drawBrackets(sim) {
       const g = this.ctx, c = this.c, u = sim.cfg.ui, Hs = sim.line.H;
       for (const { tr, lead, gap } of sim.gapPairs()) {
-        const a = this.trainXY(sim, tr.s, tr.mode === 'layover'), b = this.trainXY(sim, lead.s, lead.mode === 'layover');
+        const a = this.trainXY(sim, tr.s, sim.atTerminal(tr)), b = this.trainXY(sim, lead.s, sim.atTerminal(lead));
         if (a.dir !== b.dir) continue; // pair spans a terminal: skip
         const col = gap > sim.goal ? c.bad : gap > Hs * u.gapWarn || gap < Hs * u.gapTight ? c.late : c.ok;
         const y = a.dir === 0 ? LY - BY : LY + BY, tick = a.dir === 0 ? 5 : -5;
@@ -240,7 +245,7 @@
     /** One train with all its state badges. */
     drawTrain(sim, tr, ui) {
       const g = this.ctx, c = this.c, cfg = sim.cfg;
-      const { x, y, dir } = this.trainXY(sim, tr.s, tr.mode === 'layover');
+      const { x, y, dir } = this.trainXY(sim, tr.s, sim.atTerminal(tr)); // turning trains sit on a siding past the end
       const late = sim.lateness(tr);
       const stuck = sim.t < tr.stuckUntil;
       const sel = ui.selected.has(tr.id);

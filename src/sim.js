@@ -294,8 +294,11 @@
     /**
      * @param cfg    MD.CONFIG
      * @param level  one entry of MD.LEVELS
-     * @param opts   { hard: bool }  hard mode only changes what the player
-     *               can see, never the physics, so the baseline is shared.
+     * @param opts   { hard: bool, yard: station index }  hard mode only
+     *               changes what the player can see, never the physics, so
+     *               the baseline is shared. `yard` is the depot station
+     *               picked for this game (see Sim.pickYard); without it the
+     *               level/config value, else a pick from the level seed.
      */
     constructor(cfg, level, opts = {}) {
       cfg = deepMerge(cfg, level.config); // per-level overrides
@@ -320,10 +323,13 @@
       this.tiers = cfg.score.headwayTiers.map((f) => Math.ceil((this.line.H * f) / step) * step);
       this.goal = this.tiers[this.tiers.length - 1];
       this.lastDep = this.line.stations.map(() => [null, null]); // last serving departure per platform side
+      this.lastDepTr = this.line.stations.map(() => [null, null]); // ...and the train that made it
       this.headways = [];     // scored headways: { t, station, dir, train, hw }
       // Made-up history of typical boardings and alightings (see buildHistory).
       this.history = buildHistory(cfg, this.line, level);
       this.nextCheck = 0;     // next game time to run validate()
+      // Depot/yard station for empty-start levels.
+      this.yard = Sim.pickYard(cfg, level, makeRng(level.seed * 17 + 9), opts.yard);
 
       // Station runtime state: who is waiting, recent dwells, staff reports.
       this.stations = this.line.stations.map((s) => ({
@@ -339,7 +345,8 @@
       this.advance(cfg.shift.warmup); // warm up to t = 0
       this.logging = true;
       this.emit('shift-start', {}, 'Shift started. ' + this.line.names[0] + ' to ' + this.line.names[this.line.N - 1] + ', ' + cfg.trains.count + ' trains' +
-        (level.startEmpty ? ', all in the depot. They leave one at a time from ' + this.line.names[0] + '.' : '.'));
+        (level.startEmpty ? ', all in the yard at ' + this.line.names[this.yard] + '. They leave one at a time' +
+          (this.yard > 0 && this.yard < this.line.N - 1 ? ', in both directions.' : '.') : '.'));
     }
 
     // ---------------------------------------------------------------
@@ -356,10 +363,24 @@
       const trains = [];
       const empty = !!this.level.startEmpty;
       const lead = this.cfg.depot.firstDeparture; // depot levels: first train leaves this long after t = 0
+      // Depot levels: a train can enter service at the yard station going
+      // east (loop stop Y) or west (loop stop L - Y). The ends only have one.
+      const Y = this.yard;
+      const entries = Y === 0 ? [0] : Y === SEG ? [SEG] : [Y, L - Y];
+      const wait = (p, ph) => md(TD[p] - this.t - ph + 1e-6, C) - 1e-6; // s until a train with phase ph next leaves stop p
+      // Shift every phase by the same amount so the first train out leaves
+      // the yard exactly `lead` seconds after the start.
+      let shift = 0;
+      if (empty) {
+        shift = Infinity;
+        for (let i = 0; i < this.cfg.trains.count; i++) {
+          for (const p of entries) shift = Math.min(shift, wait(p, md(-i * H, C)) - lead);
+        }
+      }
       for (let i = 0; i < this.cfg.trains.count; i++) {
-        // Train 1 leads, the rest follow at one headway each. On a depot
-        // level, shift everyone so train 1's first departure is at `lead`.
-        const ph = md(-i * H - (empty ? lead + this.t : 0), C);
+        // Trains are spread one headway apart round the cycle (train 1
+        // leads), as in the timetable.
+        const ph = md(-i * H + shift, C);
         const tau = md(this.t + ph, C); // where in the cycle this train is now
         const tr = {
           id: i + 1, ph,
@@ -374,14 +395,18 @@
           stopBoard: 0, stopAlight: 0, // riders on / off at the current or last stop
           deployAt: null, // depot levels: when the train appears at the terminal
           deployedAt: -Infinity, // when it came out of the depot (-Infinity = started on the line)
+          entryS: 0,      // depot levels: loop stop where it enters service
           skipLeft: 0,    // express: intermediate stations still to run through
           walkOn: [],     // riders who reached the platform while this train stood there
           atSignal: false,// running but stopped behind the train ahead
         };
         if (empty) {
           // Waits in the depot until shortly before its first departure.
+          // At a middle yard it takes whichever direction's slot comes
+          // first, so the service fills in both ways at once.
           tr.mode = 'depot';
-          tr.baseDepAt = tr.depAt = this.t + md(-(this.t + ph), C);
+          tr.entryS = entries.reduce((a, b) => (wait(b, ph) < wait(a, ph) ? b : a));
+          tr.baseDepAt = tr.depAt = tr.firstDep = this.t + wait(tr.entryS, ph);
           tr.deployAt = Math.max(this.t, tr.depAt - this.cfg.depot.appearBefore);
           trains.push(tr);
           continue;
@@ -407,8 +432,32 @@
         }
         trains.push(tr);
       }
+      if (empty) {
+        // Number trains in the order they leave the yard (level events
+        // name trains by number, so "train 2" is always the second out).
+        trains.sort((a, b) => a.depAt - b.depAt).forEach((tr, i) => { tr.id = i + 1; });
+      }
       return trains;
     }
+
+    /**
+     * Pick the yard station for a game: `forced` (from the caller), else
+     * the level's `yard`, else config depot.yard, else random: one of the
+     * two ends with chance depot.endChance, otherwise any middle stop.
+     * rand() returns [0, 1); the game passes Math.random so every game
+     * differs, the sim falls back to the level seed so runs repeat.
+     */
+    static pickYard(cfg, level, rand, forced) {
+      cfg = deepMerge(cfg, level.config);
+      const N = cfg.line.stations;
+      const fixed = [forced, level.yard, cfg.depot.yard].find((v) => v !== undefined && v !== null);
+      if (fixed !== undefined) return Math.max(0, Math.min(N - 1, Math.round(fixed)));
+      if (N < 3 || rand() < cfg.depot.endChance) return rand() < 0.5 ? 0 : N - 1;
+      return 1 + Math.floor(rand() * (N - 2));
+    }
+
+    /** True if the train is standing at either end of the line. */
+    atTerminal(tr) { const k = this.stationOf(tr.stopP); return tr.mode !== 'run' && (k === 0 || k === this.line.N - 1); }
 
     // ---------------------------------------------------------------
     // Geometry and schedule helpers
@@ -486,9 +535,16 @@
     gapPairs(ord = this.order()) {
       if (ord.length < 2) return [];
       const deploying = ord.length < this.trains.length;
+      const L = this.line.L;
+      // While deploying, a pair only counts if the train ahead has already
+      // run over the spot where the follower is now (it came out of the
+      // yard behind it). Otherwise the stretch between them hasn't had a
+      // train yet and there is no gap to speak of.
+      const covered = (lead, tr) => lead.deployedAt === -Infinity ||
+        md(tr.s - lead.entryS, L) <= md(lead.s - lead.entryS, L) + 1e-9;
       return ord
         .map((tr) => ({ tr, lead: this.leader(tr, ord), gap: this.gapAhead(tr, ord) }))
-        .filter((p) => !(deploying && p.lead.deployedAt > p.tr.deployedAt));
+        .filter((p) => !deploying || covered(p.lead, p.tr));
     }
 
     /**
@@ -581,23 +637,27 @@
       }
     }
 
-    /** Put a depot train onto the west terminal platform if it is free. */
+    /** Put a depot train onto its yard platform if it is free. */
     tryDeploy(tr) {
-      // Free if no train is within minGapSeconds of the terminal, either
-      // just leaving it or about to arrive there.
+      // Free if the platform is empty and no train is within minGapSeconds
+      // of it, either just leaving or about to arrive.
       const D = this.line.cum[this.line.L], gap = this.cfg.trains.minGapSeconds;
-      const blocked = this.active().some((o) => { const d = this.distOf(o.s); return d < gap || D - d < gap; });
+      const p = tr.entryS, k = this.stationOf(p), dir = this.dirOf(p), at = this.distOf(p);
+      if (this.stations[k].standing[dir]) return;
+      const blocked = this.active().some((o) => { const d = md(this.distOf(o.s) - at, D); return d < gap || D - d < gap; });
       if (blocked) return;
+      // 'layover' = standing with doors open until a set departure time,
+      // the same state as a turnaround at the ends.
       tr.mode = 'layover';
       tr.deployedAt = this.t;
-      tr.s = 0; tr.stopP = 0; tr.arrivedAt = this.t;
+      tr.s = p; tr.stopP = p; tr.arrivedAt = this.t;
       tr.walkOn = [];
-      this.stations[0].standing[0] = tr; tr.doorT = 0; tr.flow = 0; tr.toAlight = [];
+      this.stations[k].standing[dir] = tr; tr.doorT = 0; tr.flow = 0; tr.toAlight = [];
       tr.stopBoard = tr.stopAlight = 0;
       tr.baseDepAt = Math.max(tr.depAt, this.t + this.cfg.timetable.minLayover);
       tr.depAt = tr.baseDepAt + tr.pendingHold;
       tr.holdTotal = tr.pendingHold; tr.pendingHold = 0;
-      this.emit('deploy', { train: tr.id, departs: Math.round(tr.depAt) }, 'Train ' + tr.id + ' is out of the depot at ' + this.line.names[0] + '.', 'ok');
+      this.emit('deploy', { train: tr.id, departs: Math.round(tr.depAt) }, 'Train ' + tr.id + ' is out of the yard at ' + this.line.names[k] + ', heading ' + (dir === 0 ? 'east' : 'west') + '.', 'ok');
     }
 
     /** Move one train forward by dt according to its mode. */
@@ -817,8 +877,14 @@
       st.dwellHist.unshift(rec); st.dwellHist.length = Math.min(st.dwellHist.length, keep);
       // Headway at this platform: time since the previous train left it.
       const prev = this.lastDep[k][dir0];
-      if (prev !== null && this.logging) this.headways.push({ t: this.t, station: k, dir: dir0, train: tr.id, hw: this.t - prev });
+      // At the start of service from a middle yard some timetable slots
+      // have no train yet (that train went out the other way). Those
+      // missing slots are the timetable's doing, not the player's, so
+      // they are taken off the scored gap (unserved = 0 on a normal day).
+      const unserved = prev === null ? 0 : this.unservedSlots(this.lastDepTr[k][dir0], tr) * this.line.H;
+      if (prev !== null && this.logging) this.headways.push({ t: this.t, station: k, dir: dir0, train: tr.id, hw: this.t - prev - unserved });
       this.lastDep[k][dir0] = this.t;
+      this.lastDepTr[k][dir0] = tr;
       this.emit('depart', { train: tr.id, station: k, dir: dir0, dwell: Math.round(dwell * 10) / 10,
         on: tr.stopBoard, off: tr.stopAlight, load: tr.riders.length, held: tr.holdTotal, headway: prev === null ? null : Math.round(this.t - prev) });
       tr.mode = 'run';
@@ -833,8 +899,26 @@
     /** Fire a scripted event. Add new event types here. */
     startEvent(e) {
       if (e.type === 'breakdown') {
-        const tr = this.trains[e.train - 1];
-        if (!tr) return;
+        // The named train, unless it is in the yard, turning around, or
+        // about to reach an end (the turnaround slack would swallow the
+        // stall): then the next train that is out in the middle of a trip.
+        // With a random yard the named train can be anywhere, and a
+        // breakdown should always matter.
+        const { SEG, L } = this.line;
+        const toEnd = (o) => (o.s <= SEG ? SEG - o.s : L - o.s); // stops left before turning around
+        const ok = (o) => o.mode !== 'depot' && o.mode !== 'layover' && toEnd(o) >= (e.minStopsToEnd ?? 2.5);
+        let tr;
+        if (e.train === 'lagging') {
+          // the train with the biggest gap ahead of it, so the stall
+          // always stretches a gap that is already long
+          const ord = this.order();
+          const cands = this.active().filter(ok);
+          tr = cands.sort((a, b) => this.gapAhead(b, ord) - this.gapAhead(a, ord))[0] || this.trains[0];
+        } else {
+          tr = this.trains[e.train - 1];
+          if (!tr) return;
+          for (let i = 1; i < this.trains.length && !ok(tr); i++) tr = this.trains[(e.train - 1 + i) % this.trains.length];
+        }
         const err = (this.rng() * 2 - 1) * (e.estimateError || 0);
         tr.stuckUntil = this.t + e.duration;
         tr.incident = {
@@ -1008,6 +1092,32 @@
      * three stars, under tiers[1] two, under tiers[0] one. So stars can
      * only go down during a shift.
      */
+    /**
+     * Timetable slots between train a and the next train b at a platform
+     * that no train runs (0 normally). Trains sit one headway apart in
+     * phase, so b is (1 + unserved) headways behind a.
+     */
+    unservedSlots(a, b) {
+      const { C, H } = this.line;
+      return Math.max(0, Math.round(md(a.ph - b.ph, C) / H) - 1);
+    }
+
+    /**
+     * Same, for a gap still open at platform (k, dir) whose last train was
+     * a: the next train due is the first one behind a (in timetable
+     * order) that is in service by the time its slot here comes up.
+     */
+    unservedOpen(k, dir, a) {
+      const { C, H, TD, L } = this.line;
+      const p = dir === 0 ? k : L - k;
+      const slotA = this.lastDep[k][dir] + md(TD[p] - this.lastDep[k][dir] - a.ph + C / 2, C) - C / 2;
+      for (let j = 1; j < this.trains.length; j++) {
+        const b = this.trains.find((o) => Math.abs(md(a.ph - o.ph, C) - j * H) < 1);
+        if (b && (b.firstDep === undefined || b.firstDep <= slotA + j * H + 1)) return j - 1;
+      }
+      return 0;
+    }
+
     goalStats() {
       const goal = this.goal;
       let total = this.headways.length, kept = this.headways.filter((h) => h.hw <= goal + 1e-6).length;
@@ -1015,13 +1125,13 @@
       this.lastDep.forEach((sides, k) => sides.forEach((t0, dir) => {
         if (t0 === null) return;
         if ((k === 0 && dir === 1) || (k === this.line.N - 1 && dir === 0)) return; // no service that way
-        const open = this.t - t0;
+        const open = this.t - t0 - this.unservedOpen(k, dir, this.lastDepTr[k][dir]) * this.line.H;
         if (open > goal) { total++; worst = Math.max(worst, open); }
       }));
       // also the longest gap still open right now, even if under the goal
       this.lastDep.forEach((sides, k) => sides.forEach((t0, dir) => {
         if (t0 === null || (k === 0 && dir === 1) || (k === this.line.N - 1 && dir === 0)) return;
-        worst = Math.max(worst, this.t - t0);
+        worst = Math.max(worst, this.t - t0 - this.unservedOpen(k, dir, this.lastDepTr[k][dir]) * this.line.H);
       }));
       const share = total ? kept / total : 1;
       const stars = this.tiers.filter((lim) => worst <= lim + 1e-6).length;
@@ -1302,8 +1412,8 @@
     }
 
     /** Play a level to the end with no commands. Used for the baseline. */
-    static runDoNothing(cfg, level) {
-      const s = new Sim(cfg, level, {});
+    static runDoNothing(cfg, level, opts = {}) {
+      const s = new Sim(cfg, level, { yard: opts.yard });
       s.advance(cfg.shift.length - s.t);
       return s.metrics();
     }
