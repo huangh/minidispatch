@@ -57,6 +57,8 @@ straight from disk (browsers block loading local JSON files).
 - `tests/ui.test.js`: screen checks (`npm run test:ui`, needs Playwright): plays levels as an iPhone (portrait, landscape) and a desktop, and checks that drawn trains, rider counts, clock, gaps and the info panel match the sim, that the page scrolls on touch, and box select works. Screenshots land in `tests/screens/`.
 - The sim also checks itself every 5 game seconds while you play (bottom of the page says "Self-check: OK").
 - `tools/calibrate.js`: `node tools/calibrate.js` plays every level headless (do nothing vs a simple auto dispatcher) and checks no rider gets lost. Use it after changing tuning values to see whether the star thresholds still make sense.
+- `tools/compare-versions.js`: `node tools/compare-versions.js <old checkout> <new checkout>` plays both versions with the same scripted plans and prints every number that moved.
+- `AGENTS.md`, `.claude/agents/`: how the AI agents that work on this repo are set up, one file per role.
 
 ## Data
 
