@@ -29,6 +29,7 @@
     focus: null,            // { type: 'train'|'station', id } shown in the info panel
     amount: CONFIG.holdAmount.start,
     skip: CONFIG.skipStops.start, // stations an express runs through
+    turnStop: null,         // loop stop picked for a short turn (null = the first possible)
     histBand: null,         // history table: half hour shown (null = follow the clock)
     estCmdId: null,         // estimate table: which command to preview
     previewCmd: null,       // command whose per-train amounts are previewed on the map
@@ -101,7 +102,8 @@
       row('Gaps under ' + fmt(you.goal), pct(you.keptShare), pct(base.keptShare)) +
       row('Average wait', fmt(you.avgWait), fmt(base.avgWait)) +
       row('Rider minutes waiting', Math.round(you.waitMin), Math.round(base.waitMin)) +
-      row('Rider minutes on board', Math.round(you.rideMin), Math.round(base.rideMin));
+      row('Rider minutes on board', Math.round(you.rideMin), Math.round(base.rideMin)) +
+      (you.putOff ? row('Put off by short turns', you.putOff, base.putOff) + row('Their average extra wait', fmt(you.putOffWait), '–') : '');
     const t = you.tiers;
     const next = you.stars < 3 ? 'For ' + starsText(you.stars + 1) + ' keep every gap under ' + fmt(t[you.stars]) + '.' : 'Every gap stayed under the goal.';
     $('endNote').textContent = 'Your longest gap was ' + fmt(you.worstHeadway) + '. ' + next;
@@ -218,8 +220,16 @@
     if (!force && performance.now() - lastEst < 250) return; // 4x a second is plenty
     lastEst = performance.now();
     el.hidden = false;
-    const choices = CONFIG.commands.filter((c) => c.type === 'hold' || c.type === 'express');
+    refreshTurnRow(); // trains move, so the stations left to turn at change
+    const choices = CONFIG.commands.filter((c) => c.type === 'hold' || c.type === 'express' || c.type === 'turn');
     const cmd = (ui.previewCmd && choices.includes(ui.previewCmd) && ui.previewCmd) || choices.find((c) => c.id === ui.estCmdId) || choices[0];
+    const seg = '<h2>Estimated effect on the gaps</h2><div class="seg">' + choices.map((c) =>
+      '<button data-est="' + c.id + '" class="' + (c === cmd ? 'on' : '') + '">' + c.label + '</button>').join('') + '</div>';
+    if (cmd.type === 'turn') {
+      const html = seg + turnEstimateHtml();
+      if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
+      return;
+    }
     const plan = sim.planCommand(cmd, [...ui.selected], paramFor(cmd));
     const f = sim.forecast(cmd.type, plan);
     const goal = sim.goal;
@@ -230,8 +240,7 @@
       return '<td class="' + cls + '">' + g(now) + ' → ' + g(after) + '</td>';
     };
     const label = (p) => (cmd.type === 'express' ? 'skip ' + p.amount : '+' + fmt(p.amount));
-    let html = '<h2>Estimated effect on the gaps</h2><div class="seg">' + choices.map((c) =>
-      '<button data-est="' + c.id + '" class="' + (c === cmd ? 'on' : '') + '">' + c.label + '</button>').join('') + '</div>';
+    let html = seg;
     if (!f.length) html += '<p class="muted">Needs at least two trains on the line.</p>';
     for (const t of f.slice(0, 3)) {
       const p = plan.find((q) => q.train === t.train);
@@ -245,6 +254,66 @@
       'Estimated from history and the platforms you can see; breakdowns and signals can change it.</p>';
     if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
   }
+  // -------------------------------------------------------------------
+  // Short turn: which station, and what it would do
+  // -------------------------------------------------------------------
+
+  /** The selected train and where it could turn back: { tr, stops, stop }, or { why } if it can't. */
+  function turnChoice() {
+    const sim = ui.sim, ids = [...ui.selected];
+    if (ids.length !== 1) return { why: 'Pick one train to turn it back early.' };
+    const tr = sim.trains[ids[0] - 1];
+    if (tr.turning) return { why: 'Already turning back.' };
+    if (sim.trains.some((x) => x.mode === 'depot')) return { why: 'Possible once every train is out of the yard.' };
+    const stops = sim.turnOptions(tr);
+    if (!stops.length) return { why: 'Too close to the end of the line.' };
+    return { tr, stops, stop: stops.includes(ui.turnStop) ? ui.turnStop : stops[0] };
+  }
+  const stationAt = (p) => ui.sim.line.names[ui.sim.stationOf(p)];
+
+  /** Contents of the short turn row in the command bar. */
+  function turnRowHtml() {
+    const c = turnChoice(), cmd = CONFIG.commands.find((x) => x.type === 'turn');
+    if (c.why) return '<span class="lbl">Short turn</span><span class="muted">' + c.why + '</span>';
+    const i = c.stops.indexOf(c.stop);
+    return '<span class="lbl">Turn at</span><button data-turn="-1" aria-label="Earlier station"' + (i === 0 ? ' disabled' : '') + '>−</button><span id="turnAt">' + esc(stationAt(c.stop)) +
+      '</span><button data-turn="1" aria-label="Later station"' + (i === c.stops.length - 1 ? ' disabled' : '') + '>+</button>' + cmdButton(cmd);
+  }
+
+  /** Redraw the row only when it changed, so a press is never lost. */
+  function refreshTurnRow() {
+    const row = $('turnRow');
+    if (!row) return;
+    const html = turnRowHtml();
+    if (row.dataset.html !== html) { row.innerHTML = html; row.dataset.html = html; }
+  }
+
+  function changeTurn(dir) {
+    const c = turnChoice();
+    if (c.why) return;
+    ui.turnStop = c.stops[Math.max(0, Math.min(c.stops.length - 1, c.stops.indexOf(c.stop) + dir))];
+    ui.estCmdId = CONFIG.commands.find((x) => x.type === 'turn').id; // show what this choice would do
+    renderEstimate(true);
+  }
+
+  function turnEstimateHtml() {
+    const c = turnChoice(), sim = ui.sim;
+    if (c.why) return '<p class="muted">' + c.why + '</p>';
+    const f = sim.forecastTurn(c.tr, c.stop);
+    if (!f) return '<p class="muted">No estimate for this turn.</p>';
+    const g = (v) => (v === null ? '–' : fmt(v));
+    const row = (r) => {
+      const cls = r.after !== null && r.after > sim.goal ? 'bad' : r.now !== null && r.now > sim.goal && r.after !== null ? 'good' : '';
+      return '<tr><td>' + esc(sim.line.names[r.k]) + ' ' + (r.dir === 0 ? '→' : '←') + '</td><td>' + (r.gain ? 'gains a train' : 'misses a train') +
+        '</td><td class="' + cls + '">' + g(r.now) + ' → ' + g(r.after) + '</td></tr>';
+    };
+    return '<p style="margin:8px 0 4px"><b>Train ' + c.tr.id + '</b> turns back at ' + esc(stationAt(c.stop)) + '. About <b>' + f.off + '</b> rider' + (f.off === 1 ? ' has' : 's have') + ' to get off' +
+      (f.off && f.wait !== null ? ' and wait about <b>' + fmt(f.wait) + '</b> for the next train' : '') + '.</p>' +
+      '<div class="scroll"><table><tr><th>Stop</th><th>Effect</th><th>Longest gap</th></tr>' + f.rows.map(row).join('') + '</table></div>' +
+      '<p class="note">Gaps read "now → after the turn", around the time this train would have called. Red: over the ' + fmt(sim.goal) + ' goal. ' +
+      'A rough guide, often a minute or more out: breakdowns, crowds and signals can change it.</p>';
+  }
+
   $('est').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-est]');
     if (b) { ui.estCmdId = b.dataset.est; renderEstimate(true); }
@@ -288,7 +357,7 @@
       hist.length
         ? '<table><tr><th>Left at</th><th>' + (showTrain ? 'Train' : 'Station') + '</th><th>Off</th><th>On</th><th>Dwell</th><th>Held</th></tr>' +
           hist.map((d) => '<tr><td>' + clock(d.t).slice(0, 5) + '</td><td>' + (showTrain ? d.train : names[d.station]) +
-            '</td><td>' + d.off + '</td><td>' + d.on + '</td><td>' + fmt(d.dwell) + '</td><td>' + (d.held ? fmt(d.held) : '') + '</td></tr>').join('') + '</table>'
+            '</td><td>' + d.off + '</td><td>' + d.on + '</td><td>' + fmt(d.dwell) + '</td><td>' + (d.turned ? 'turned' : d.held ? fmt(d.held) : '') + '</td></tr>').join('') + '</table>'
         : '<p class="muted">No departures yet.</p>';
 
     if (ui.focus.type === 'train') {
@@ -332,9 +401,11 @@
     if (Math.abs(late) >= c.ui.lateWarn && sim.t >= tr.stuckUntil) out.push('Amber outline: ' + fmt(Math.abs(late)) + (late > 0 ? ' late' : ' early') + ' against the timetable. The dashed box on the line is where it should be now.');
     if (tr.pendingHold > 0) out.push('Blue "hold" tag: will wait ' + fmt(tr.pendingHold) + ' extra at its next station.');
     if (tr.mode !== 'run' && tr.holdTotal > 0) out.push('Blue ring and "held" tag: kept at the platform by your hold; the ring empties as it runs out.');
+    if (tr.turning) out.push('Teal tag: turning back here. ' + (tr.turning === 'empty' ? 'Everyone gets off; ' + tr.toAlight.length + ' still to go.' : tr.turning === 'wait' ? 'Empty, waiting for the opposite platform to clear.' : 'Crossing to the opposite platform.'));
+    else if (tr.turnAt !== null) out.push('Teal "turn" tag: will turn back at ' + esc(sim.line.names[sim.stationOf(tr.turnAt)]) + '. Everyone on board has to get off there. Release cancels it.');
     if (tr.skipLeft > 0) out.push('Purple "express" tag: will run through the next ' + tr.skipLeft + ' station' + (tr.skipLeft === 1 ? '' : 's') + ' without stopping.');
     if (tr.mode === 'run' && tr.atSignal) out.push('Red "signal" tag: stopped on the track because train ' + (ahead ? ahead.id : '?') + ' ahead is too close. It moves again when that train does.');
-    if (tr.mode === 'dwell' && !tr.holdTotal) out.push('Grey tag: how long the doors have been open. Every rider getting on or off adds time, more on a full train or a packed platform.');
+    if (tr.mode === 'dwell' && !tr.holdTotal && !tr.turning) out.push('Grey tag: how long the doors have been open. Every rider getting on or off adds time, more on a full train or a packed platform.');
     if (tr.mode === 'layover') out.push('"dep" tag: time until it leaves on its next scheduled trip.');
     if (ui.selected.has(tr.id)) out.push('Blue dashed outline: selected. Orders go to selected trains only.');
     return out;
@@ -363,7 +434,7 @@
       return;
     }
     const ids = [...ui.selected].sort((a, b) => a - b);
-    const btn = (c) => '<button class="go" data-cmd="' + c.id + '" title="' + esc(c.hint || '') + '">' + c.label + '<kbd>' + c.key + '</kbd></button>';
+    const btn = cmdButton;
     const of = (type) => CONFIG.commands.filter((c) => c.type === type);
     const stops = (n) => n + ' stop' + (n === 1 ? '' : 's');
     bar.classList.add('active');
@@ -374,8 +445,15 @@
         '</span><button data-amt="1" aria-label="Longer">+</button>' + of('hold').map(btn).join('') + '</div>' : '') +
       (of('express').length ? '<div class="row"><span class="lbl">Skip</span><button data-skip="-1" aria-label="Fewer stops">−</button><span id="skip">' + stops(ui.skip) +
         '</span><button data-skip="1" aria-label="More stops">+</button>' + of('express').map(btn).join('') + '</div>' : '') +
+      (of('turn').length ? '<div class="row" id="turnRow"></div>' : '') +
       '<div class="row">' + of('release').map(btn).join('') + '<button data-clear="1">Clear <kbd>esc</kbd></button></div>' +
       '<div class="row hint" id="cmdHint"></div>';
+    refreshTurnRow();
+  }
+
+  /** One command button for the bar. */
+  function cmdButton(c) {
+    return '<button class="go" data-cmd="' + c.id + '" title="' + esc(c.hint || '') + '">' + c.label + '<kbd>' + c.key + '</kbd></button>';
   }
 
   /** Escape text for use inside HTML attributes and content. */
@@ -386,6 +464,7 @@
     if (!b) return;
     if (b.dataset.amt) changeAmount(+b.dataset.amt);
     else if (b.dataset.skip) changeSkip(+b.dataset.skip);
+    else if (b.dataset.turn) changeTurn(+b.dataset.turn);
     else if (b.dataset.drop) { ui.selected.delete(+b.dataset.drop); ui.previewCmd = null; buildCommandBar(); }
     else if (b.dataset.clear) clearSelection();
     else if (b.dataset.cmd) runCommand(CONFIG.commands.find((c) => c.id === b.dataset.cmd));
@@ -416,11 +495,12 @@
     renderEstimate(true);
   }
 
-  /** The number a command uses: seconds for a hold, stations for an express. */
-  const paramFor = (cmd) => (cmd.type === 'express' ? ui.skip : ui.amount);
+  /** The number a command uses: seconds for a hold, stations for an express, the loop stop for a short turn. */
+  const paramFor = (cmd) => (cmd.type === 'turn' ? turnChoice().stop : cmd.type === 'express' ? ui.skip : ui.amount);
 
   function runCommand(cmd) {
     if (!cmd || !ui.selected.size || ui.ended) return;
+    if (cmd.type === 'turn' && turnChoice().why) return; // the bar says why
     ui.sim.applyCommand(cmd, [...ui.selected], paramFor(cmd));
     clearSelection();
   }
@@ -428,6 +508,7 @@
   /** Map of trainId -> preview label for the command being pointed at, or null. */
   function previewPlan() {
     const cmd = ui.previewCmd;
+    if (cmd && cmd.type === 'turn' && ui.selected.size) { const c = turnChoice(); return c.why ? null : new Map([[c.tr.id, 'turn: ' + stationAt(c.stop)]]); }
     if (!cmd || !ui.selected.size || (cmd.type !== 'hold' && cmd.type !== 'express')) return null;
     return new Map(ui.sim.planCommand(cmd, [...ui.selected], paramFor(cmd))
       .map((p) => [p.train, cmd.type === 'express' ? 'skip ' + p.amount : '+' + fmt(p.amount)]));
@@ -436,6 +517,7 @@
   function clearSelection() {
     ui.selected.clear();
     ui.previewCmd = null;
+    ui.turnStop = null;
     buildCommandBar();
   }
 

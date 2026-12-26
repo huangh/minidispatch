@@ -42,7 +42,7 @@ async function compare(page, label) {
     const fmt = MD.util.fmt;
     return {
       t: sim.t,
-      active: sim.active().map((tr) => ({ id: tr.id, load: tr.riders.length, mode: tr.mode, doorT: tr.doorT, held: tr.holdTotal, stuck: sim.t < tr.stuckUntil, dir: sim.dirOf(tr.s), fmtDoor: fmt(tr.doorT) })),
+      active: sim.active().map((tr) => ({ id: tr.id, load: tr.riders.length, mode: tr.mode, doorT: tr.doorT, held: tr.holdTotal, stuck: sim.t < tr.stuckUntil, dir: sim.dirOf(tr.s), fmtDoor: tr.turning ? MD.turnStatus(sim, tr) : fmt(tr.doorT) })),
       depot: sim.trains.filter((tr) => tr.mode === 'depot').map((tr) => ({ id: tr.id, leaves: clock(tr.depAt).slice(0, 5) })),
       drawn: renderer.hits.trains,
       drawnStations: renderer.hits.stations.drawn,
@@ -215,6 +215,30 @@ async function run(name, ctxOpts, touch) {
   const exTag = await page.evaluate((ex) => MD.game.renderer.hits.trains.find((h) => h.id === ex).tag, ex);
   check(/express: skip [12]/.test(exTag || ''), `[${name}] express train should show its tag, shows "${exTag}"`);
   await page.screenshot({ path: `${OUT}/${name}-2b-express.png`, fullPage: true });
+
+  // Short turn: pick a station, see the estimate, give the order, watch it cross over.
+  const st = await page.evaluate(() => { const s = MD.game.ui.sim; const t = s.active().find((x) => x.mode === 'run' && !x.pendingHold && !x.skipLeft && s.t >= x.stuckUntil && s.turnOptions(x).length > 1); return { id: t.id, stops: s.turnOptions(t), names: s.turnOptions(t).map((p) => s.line.names[s.stationOf(p)]) }; });
+  await tapTrain(page, st.id, touch);
+  check(await page.evaluate(() => document.getElementById('turnAt').textContent) === st.names[0], `[${name}] short turn should start at ${st.names[0]}`);
+  await page.click('button[data-turn="1"]');
+  check(await page.evaluate(() => document.getElementById('turnAt').textContent) === st.names[1], `[${name}] short turn + should move to ${st.names[1]}`);
+  const te = await page.evaluate(([id, stop]) => { const s = MD.game.ui.sim, f = s.forecastTurn(s.trains[id - 1], stop), r = f.rows[0]; const g = (v) => (v === null ? '–' : MD.util.fmt(v)); return { text: document.getElementById('est').textContent, off: 'About ' + f.off + ' rider', gap: g(r.now) + ' → ' + g(r.after) }; }, [st.id, st.stops[1]]);
+  check(te.text.includes(te.off) && te.text.includes(te.gap), `[${name}] short turn estimate should say "${te.off}" and "${te.gap}": ${te.text.slice(0, 200)}`);
+  await page.screenshot({ path: `${OUT}/${name}-2e-turn-estimate.png`, fullPage: true });
+  const before3 = await snap();
+  await page.click('button[data-cmd="short-turn"]');
+  check(await page.evaluate((id) => MD.game.ui.sim.trains[id - 1].turnAt, st.id) === st.stops[1], `[${name}] short turn order did not reach train ${st.id}`);
+  check(JSON.stringify(await snap()) === JSON.stringify(before3), `[${name}] short turn changed another order`);
+  await jumpTo(page, (await page.evaluate(() => MD.game.ui.sim.t)) + 1);
+  const tTag = await page.evaluate((id) => MD.game.renderer.hits.trains.find((h) => h.id === id).tag, st.id);
+  check(tTag === 'turn: ' + st.names[1], `[${name}] train should show "turn: ${st.names[1]}", shows "${tTag}"`);
+  await page.screenshot({ path: `${OUT}/${name}-2f-turn-ordered.png`, fullPage: true });
+  for (const stage of ['empty', 'cross']) {
+    await page.evaluate(([id, stage]) => { const s = MD.game.ui.sim, t = s.trains[id - 1]; let n = 0; while (t.turning !== stage && n++ < 8000) s.advance(0.25); s.advance(stage === 'cross' ? 22 : 2); }, [st.id, stage]);
+    await jumpTo(page, 0);
+    await compare(page, `${name} turn ${stage}`);
+    await page.screenshot({ path: `${OUT}/${name}-2g-turn-${stage}.png`, fullPage: true });
+  }
 
   // Key overlay opens and closes.
   await page.click('#keyBtn');
