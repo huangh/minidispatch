@@ -89,9 +89,9 @@ all open from the start and nothing carries over between them.
 
 | ID | Feature | How it works | Status |
 | --- | --- | --- | --- |
-| P1 | Phone play | Page scrolls over the tinted map; in portrait the map swipes sideways | live |
-| P2 | Vertical layout | Line runs down the screen in portrait and keeps its state on rotation | building |
-| P3 | Line side setting | Left or right side for P2, in a settings menu on the home screen | building |
+| P1 | Phone play | Page scrolls over the tinted map. Order buttons stick to the bottom in portrait while a train is selected | live |
+| P2 | Vertical layout | On a phone held upright the line runs down the screen. Rotating keeps the game exactly as it was | live |
+| P3 | Line side setting | Left (default) or right side for P2, set on the start screen and remembered | live |
 | P4 | Run log | Every rider and event as JSON | live |
 
 ## Ideas parked
@@ -105,4 +105,5 @@ all open from the start and nothing carries over between them.
 
 | Date | Change |
 | --- | --- |
-| 2026-12-26 | First version, written from the code with the random yard (L7). P2 and P3 requested |
+| 2026-12-26 | Vertical layout (P2) and side setting (P3) are live. Level 1's 1-star limit loosened so doing nothing earns 1 star from every yard |
+| 2026-12-26 | First version, written from the code with the random yard (L7) |
