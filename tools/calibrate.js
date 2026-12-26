@@ -21,7 +21,7 @@ function autoDispatch(sim) {
   // intermediate stop with no hold gets held for half the imbalance
   // between the gap behind it and the gap ahead of it.
   const ord = sim.order();
-  if (ord.length < sim.trains.length) return; // trains still in the depot: gaps aren't meaningful yet
+  if (ord.length < sim.cfg.trains.count) return; // trains still in the depot: gaps aren't meaningful yet
   const H = sim.line.H;
   for (const tr of ord) {
     if (tr.mode !== 'dwell' || tr.holdTotal > 0 || sim.t < tr.stuckUntil) continue;

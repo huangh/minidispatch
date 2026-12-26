@@ -54,6 +54,15 @@
       // `yard: <index>` (or config.depot.yard).
       yard: null,
       endChance: 0.7,     // random yards: chance it is at one of the two ends; otherwise any middle stop
+
+      // Manual dispatch: trains wait in the yard until the player sends them.
+      // false = they leave by themselves on the timetable, and there are no
+      // spares. The comparison run on the end screen always follows the
+      // timetable.
+      manual: true,
+      loadTime: 30,       // a train you send stands at the yard platform this long before it leaves (s)
+      firstTrainGrace: 120, // the first train at each platform may be this late before the gap counts as longer (s): it stops at every crowd that built up overnight
+      spares: 1,          // extra trains in the yard beyond the timetable's, to send when needed (every level)
     },
     timetable: {
       scheduledDwell: 28, // dwell the timetable assumes at intermediate stations (s)

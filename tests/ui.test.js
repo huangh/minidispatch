@@ -2,6 +2,7 @@
  * tests/ui.test.js: checks that what the screen shows matches the sim.
  *
  *   npm run test:ui      (needs Playwright + Chromium installed)
+ *   node tests/ui.test.js desktop     one device only
  *
  * Opens index.html in a headless browser as an iPhone (portrait and
  * landscape) and as a desktop, plays level 1 and a busy level, and at
@@ -28,9 +29,12 @@ const failures = [];
 let checks = 0;
 function check(cond, msg) { checks++; if (!cond) failures.push(msg); }
 
-/** Advance the sim to game time t and wait for two frames to be drawn. */
+/**
+ * Advance the sim to game time t, sending trains from the yard when the
+ * timetable suggests it, and wait for two frames to be drawn.
+ */
 async function jumpTo(page, t) {
-  await page.evaluate((t) => { const s = MD.game.ui.sim; if (t > s.t) s.advance(t - s.t); }, t);
+  await page.evaluate((t) => { const s = MD.game.ui.sim; while (s.t < t) { const q = s.nextSlot(); if (q && s.t >= q.at) s.sendTrain(q.p); s.advance(Math.min(1, t - s.t)); } }, t);
   await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
   await page.waitForTimeout(300); // let the 4x-a-second panels catch up
 }
@@ -43,7 +47,13 @@ async function compare(page, label) {
     return {
       t: sim.t,
       active: sim.active().map((tr) => ({ id: tr.id, load: tr.riders.length, mode: tr.mode, doorT: tr.doorT, held: tr.holdTotal, stuck: sim.t < tr.stuckUntil, dir: sim.dirOf(tr.s), fmtDoor: fmt(tr.doorT) })),
-      depot: sim.trains.filter((tr) => tr.mode === 'depot').map((tr) => ({ id: tr.id, leaves: clock(tr.depAt).slice(0, 5) })),
+      depot: sim.trains.filter((tr) => tr.mode === 'depot').map((tr) => ({ id: tr.id })),
+      yardWant: { due: sim.yardTrains().filter((tr) => !tr.spare).length, spare: sim.yardTrains().filter((tr) => tr.spare).length, name: sim.line.names[sim.yard] },
+      sends: [...document.querySelectorAll('#depot button.send')].map((b) => {
+        const v = sim.sendPreview(+b.dataset.send), g = (x) => (x === null ? 'none' : fmt(x));
+        return { text: b.textContent, want: 'Ahead ' + g(v.ahead) + ' · behind ' + g(v.behind), to: sim.endName(+b.dataset.send) };
+      }),
+      dockOnScreen: (() => { const b = document.querySelector('#depot button.send'); if (!b || !b.offsetParent) return null; const q = b.getBoundingClientRect(); return q.bottom <= innerHeight + 1; })(),
       drawn: renderer.hits.trains,
       drawnStations: renderer.hits.stations.drawn,
       queues: sim.stations.map((s) => s.queue.map((q) => q.length)),
@@ -87,7 +97,14 @@ async function compare(page, label) {
   if (r.vertical) check(r.ringX.every((x) => (r.side === 'right' ? x > r.mapW / 2 : x < r.mapW / 2)), `${tag} line should run down the ${r.side} side (x ${r.ringX[0]})`);
   for (const d of r.depot) {
     check(!r.drawn.some((x) => x.id === d.id), `${tag} depot train ${d.id} drawn on the line`);
-    check(r.depotText.includes('Train ' + d.id) && r.depotText.includes(d.leaves), `${tag} depot strip missing train ${d.id} at ${d.leaves}`);
+  }
+  if (r.depot.length) {
+    const w = r.yardWant;
+    check(r.depotText.includes('Yard at ' + w.name), `${tag} yard panel should name ${w.name}: ${r.depotText}`);
+    if (w.due) check(r.depotText.includes(`: ${w.due} train`), `${tag} yard panel should say ${w.due} trains: ${r.depotText}`);
+    if (w.spare) check(r.depotText.includes(`${w.spare} spare`), `${tag} yard panel should show the spare: ${r.depotText}`);
+    for (const b of r.sends) check(b.text.includes(b.want) && b.text.includes(' to ' + b.to), `${tag} send button "${b.text}" should say "${b.want}", to ${b.to}`);
+    if (r.vertical) check(r.dockOnScreen !== false, `${tag} send button is off the bottom of the screen`);
   }
   // platforms
   if (!r.hard) r.queues.forEach((q, k) => check(JSON.stringify(r.drawnStations[k]) === JSON.stringify(q), `${tag} station ${k} shows ${r.drawnStations[k]} waiting, really ${q}`));
@@ -135,6 +152,15 @@ async function run(name, ctxOpts, touch) {
   await page.evaluate(() => MD.game.ui.paused || document.getElementById('pause').click());
   const startActive = await page.evaluate(() => MD.game.ui.sim.active().length);
   check(startActive <= 1, `[${name}] level 1 should start with at most one train out, had ${startActive}`);
+
+  // Manual dispatch: nothing leaves by itself; tapping Send sends one train.
+  await page.evaluate(() => MD.game.ui.sim.advance(20));
+  check(await page.evaluate(() => MD.game.ui.sim.active().length) === 0, `[${name}] a train left the yard without being sent`);
+  await page.waitForTimeout(100);
+  await page.screenshot({ path: `${OUT}/${name}-1-L1-0-yard.png` });
+  await (touch ? page.tap('#depot button.send') : page.click('#depot button.send'));
+  const sent = await page.evaluate(() => { const s = MD.game.ui.sim; s.advance(1); return s.active().map((t) => t.id); });
+  check(JSON.stringify(sent) === '[1]', `[${name}] Send should put train 1 on the line, got ${sent}`);
 
   // Map looks like its own area.
   const bg = await page.evaluate(() => [getComputedStyle(document.getElementById('map')).backgroundColor, getComputedStyle(document.body).backgroundColor]);
@@ -272,7 +298,7 @@ async function run(name, ctxOpts, touch) {
     if (i === 0) strip = await page.evaluate(() => document.getElementById('depot').textContent);
     await page.screenshot({ path: `${OUT}/${name}-4b-yard-${i + 1}-t${t}.png`, fullPage: true });
   }
-  check(strip.includes('Yard: ' + yardInfo.name) && strip.includes('east') && strip.includes('west'), `[${name}] yard strip should name the yard and both directions: ${strip}`);
+  check(strip.includes('Yard at ' + yardInfo.name) && (strip.match(/Send/g) || []).length === 2, `[${name}] yard strip should name the yard and both directions: ${strip}`);
   const dirs = await page.evaluate(() => { const s = MD.game.ui.sim; return [...new Set(s.active().map((t) => s.dirOf(t.s)))].length; });
   check(dirs === 2, `[${name}] middle yard should have trains out both ways by 8:40, had ${dirs} direction(s)`);
 
@@ -348,10 +374,16 @@ async function rotation() {
 }
 
 (async () => {
-  await rotation();
-  await run('iphone-portrait', devices['iPhone 13'], true);
-  await run('iphone-landscape', devices['iPhone 13 landscape'], true);
-  await run('desktop', { viewport: { width: 1280, height: 900 } }, false);
+  // Each has its own browser, so they can run side by side.
+  // Name one or more to run only those: node tests/ui.test.js desktop
+  const all = {
+    rotate: rotation,
+    'iphone-portrait': () => run('iphone-portrait', devices['iPhone 13'], true),
+    'iphone-landscape': () => run('iphone-landscape', devices['iPhone 13 landscape'], true),
+    desktop: () => run('desktop', { viewport: { width: 1280, height: 900 } }, false),
+  };
+  const only = process.argv.slice(2);
+  await Promise.all(Object.keys(all).filter((k) => !only.length || only.includes(k)).map((k) => all[k]()));
   console.log(`${checks} checks, ${failures.length} failed. Screenshots in tests/screens/`);
   failures.slice(0, 40).forEach((f) => console.log('FAIL ' + f));
   process.exitCode = failures.length ? 1 : 0;
