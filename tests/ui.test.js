@@ -61,6 +61,8 @@ async function compare(page, label) {
       depotText: document.getElementById('depot').hidden ? '' : document.getElementById('depot').textContent,
       problems: sim.problems.length + sim.validate().length,
       pageWidth: document.documentElement.scrollWidth, viewWidth: innerWidth,
+      mapW: renderer.L.W, mapH: renderer.L.H, vertical: renderer.vertical, side: renderer.side,
+      ringX: renderer.hits.stations.map((h) => h.x),
       capacity: sim.cfg.trains.capacity,
     };
   });
@@ -73,12 +75,16 @@ async function compare(page, label) {
     if (!d) continue;
     check(d.load === a.load, `${tag} train ${a.id} shows ${d.load} riders, has ${a.load}`);
     check(a.load <= r.capacity, `${tag} train ${a.id} over capacity`);
-    check(d.x > 0 && d.x < 1000 && d.y > 0 && d.y < 360, `${tag} train ${a.id} drawn off the map at ${d.x},${d.y}`);
+    check(d.x > 0 && d.x < r.mapW && d.y > 0 && d.y < r.mapH, `${tag} train ${a.id} drawn off the map at ${d.x},${d.y}`);
     if (a.mode === 'dwell' && !a.held && !a.stuck) check(d.tag === a.fmtDoor, `${tag} train ${a.id} dwell tag "${d.tag}" should be "${a.fmtDoor}"`);
   }
   for (const a of r.drawn) for (const b of r.drawn) {
-    if (a.id < b.id && a.y === b.y) check(Math.abs(a.x - b.x) >= 44, `${tag} trains ${a.id} and ${b.id} overlap (${Math.abs(a.x - b.x).toFixed(1)} apart)`);
+    // same lane (same side of the line): far enough apart along it
+    const lane = r.vertical ? a.x === b.x : a.y === b.y, gap = r.vertical ? Math.abs(a.y - b.y) : Math.abs(a.x - b.x);
+    if (a.id < b.id && lane) check(gap >= (r.vertical ? 37 : 44), `${tag} trains ${a.id} and ${b.id} overlap (${gap.toFixed(1)} apart)`);
   }
+  // vertical map: the line runs down the chosen side
+  if (r.vertical) check(r.ringX.every((x) => (r.side === 'right' ? x > r.mapW / 2 : x < r.mapW / 2)), `${tag} line should run down the ${r.side} side (x ${r.ringX[0]})`);
   for (const d of r.depot) {
     check(!r.drawn.some((x) => x.id === d.id), `${tag} depot train ${d.id} drawn on the line`);
     check(r.depotText.includes('Train ' + d.id) && r.depotText.includes(d.leaves), `${tag} depot strip missing train ${d.id} at ${d.leaves}`);
@@ -103,11 +109,11 @@ async function tapTrain(page, id, touch) {
     const wrap = document.getElementById('mapWrap');
     const c = document.getElementById('map');
     let r = c.getBoundingClientRect();
-    const px = r.left + (h.x / 1000) * r.width;
-    if (px < 0 || px > innerWidth) { wrap.scrollLeft += px - innerWidth / 2; r = c.getBoundingClientRect(); }
-    c.scrollIntoView({ block: 'center' });
+    const { W, H } = MD.game.renderer.L;
+    // bring the train itself to the middle of the screen
+    scrollBy(0, r.top + (h.y / H) * r.height - innerHeight / 2);
     r = c.getBoundingClientRect();
-    return { x: r.left + (h.x / 1000) * r.width, y: r.top + (h.y / 360) * r.height };
+    return { x: r.left + (h.x / W) * r.width, y: r.top + (h.y / H) * r.height };
   }, id);
   if (touch) await page.touchscreen.tap(p.x, p.y); else await page.mouse.click(p.x, p.y);
   await page.waitForTimeout(150);
@@ -197,7 +203,7 @@ async function run(name, ctxOpts, touch) {
   check(await page.evaluate(() => MD.game.ui.selected.size === 0), `[${name}] selection should clear after an order`);
 
   // Express: select one train, 2 stops, only it gets it.
-  const ex = await page.evaluate(() => MD.game.ui.sim.active().find((t) => t.mode === 'run' && (t.s % 7) < 4).id);
+  const ex = await page.evaluate(() => MD.game.ui.sim.active().find((t) => t.mode === 'run' && (t.s % 7) < 4 && !t.pendingHold && !t.holdTotal).id);
   await tapTrain(page, ex, touch);
   await page.click('button[data-skip="1"]');
   const before2 = await snap();
@@ -240,7 +246,7 @@ async function run(name, ctxOpts, touch) {
   if (!touch) {
     // Mouse tooltip over a train explains its marks.
     const tid = await page.evaluate(() => MD.game.ui.sim.active()[0].id);
-    const p = await page.evaluate((id) => { const h = MD.game.renderer.hits.trains.find((x) => x.id === id), r = document.getElementById('map').getBoundingClientRect(); return { x: r.left + h.x / 1000 * r.width, y: r.top + h.y / 360 * r.height }; }, tid);
+    const p = await page.evaluate((id) => { const h = MD.game.renderer.hits.trains.find((x) => x.id === id), r = document.getElementById('map').getBoundingClientRect(); const { W, H } = MD.game.renderer.L; return { x: r.left + h.x / W * r.width, y: r.top + h.y / H * r.height }; }, tid);
     await page.mouse.move(p.x, p.y);
     await page.waitForTimeout(100);
     const tip = await page.evaluate(() => !document.getElementById('tip').hidden && document.getElementById('tip').textContent);
@@ -285,7 +291,64 @@ async function run(name, ctxOpts, touch) {
   await browser.close();
 }
 
+/**
+ * Rotate a phone mid-game: same game, same selection and orders, the map
+ * just redraws the other way. Also checks the "line on the right" setting.
+ */
+async function rotation() {
+  const name = 'rotate';
+  const browser = await chromium.launch();
+  const ctx = await browser.newContext({ ...devices['iPhone 13'], deviceScaleFactor: 1 });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto(FILE);
+  await page.waitForTimeout(200);
+  // setting on the start screen
+  await page.click('#sideSet button[data-side="right"]');
+  await page.click('button[data-lv="2"]');
+  await page.screenshot({ path: `${OUT}/${name}-0-settings.png` });
+  await page.click('#go');
+  await page.evaluate(() => MD.game.ui.paused || document.getElementById('pause').click());
+  await jumpTo(page, 700);
+  await compare(page, name + ' portrait-right');
+  const id = await page.evaluate(() => MD.game.ui.sim.active().find((t) => t.mode === 'run').id);
+  await tapTrain(page, id, true);
+  await page.click('#cmd button[data-cmd]'); // first order button: hold
+  const before = await page.evaluate(() => { const { ui, renderer } = MD.game; return { t: ui.sim.t, sel: [...ui.selected], holds: ui.sim.trains.map((t) => t.pendingHold + t.holdTotal), paused: ui.paused, vertical: renderer.vertical, side: renderer.side }; });
+  check(before.vertical && before.side === 'right', `[${name}] portrait should draw the vertical map on the right (${before.vertical}, ${before.side})`);
+  check(before.holds.some((h) => h > 0), `[${name}] the hold order did not apply`);
+  await page.screenshot({ path: `${OUT}/${name}-1-portrait-right.png`, fullPage: true });
+  for (const [label, size, vert] of [['landscape', { width: 844, height: 390 }, false], ['portrait', { width: 390, height: 664 }, true]]) {
+    await page.setViewportSize(size);
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await page.waitForTimeout(300);
+    const after = await page.evaluate(() => { const { ui, renderer } = MD.game; return { t: ui.sim.t, sel: [...ui.selected], holds: ui.sim.trains.map((t) => t.pendingHold + t.holdTotal), paused: ui.paused, vertical: renderer.vertical, side: renderer.side }; });
+    check(after.vertical === vert, `[${name}] ${label}: vertical map ${after.vertical}, want ${vert}`);
+    check(after.t === before.t && after.paused === before.paused, `[${name}] ${label}: game moved on or unpaused when rotating`);
+    check(JSON.stringify(after.sel) === JSON.stringify(before.sel), `[${name}] ${label}: selection lost (${after.sel} vs ${before.sel})`);
+    check(JSON.stringify(after.holds) === JSON.stringify(before.holds), `[${name}] ${label}: holds changed when rotating`);
+    await compare(page, `${name} ${label}`);
+    await page.screenshot({ path: `${OUT}/${name}-2-${label}.png`, fullPage: true });
+  }
+  // tapping still selects in the rotated-back layout
+  await page.evaluate(() => MD.game.ui.selected.clear());
+  await tapTrain(page, id, true);
+  const sel = await page.evaluate(() => [...MD.game.ui.selected]);
+  check(sel.length === 1 && sel[0] === id, `[${name}] tap after rotating selected ${sel}, want ${id}`);
+  // left is the default again once chosen
+  await page.click('#menu');
+  await page.click('#sideSet button[data-side="left"]');
+  await page.click('#go');
+  await page.evaluate(() => MD.game.ui.paused || document.getElementById('pause').click());
+  await jumpTo(page, 400);
+  await compare(page, name + ' portrait-left');
+  check(errors.length === 0, `[${name}] script errors: ${errors.join(' | ')}`);
+  await browser.close();
+}
+
 (async () => {
+  await rotation();
   await run('iphone-portrait', devices['iPhone 13'], true);
   await run('iphone-landscape', devices['iPhone 13 landscape'], true);
   await run('desktop', { viewport: { width: 1280, height: 900 } }, false);

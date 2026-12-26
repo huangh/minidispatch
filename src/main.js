@@ -39,6 +39,24 @@
   };
   const renderer = new Renderer($('map'));
 
+  // Phones held upright get the vertical map (same rule as the CSS).
+  const portraitQuery = matchMedia('(max-width: 700px) and (orientation: portrait)');
+
+  // Player settings, kept between visits when the browser allows it.
+  //   side: which side the line runs down on the vertical map
+  const settings = { side: 'left' };
+  try { Object.assign(settings, JSON.parse(localStorage.getItem('minidispatch.settings') || '{}')); } catch (_) { /* storage blocked: defaults */ }
+  function saveSettings() {
+    try { localStorage.setItem('minidispatch.settings', JSON.stringify(settings)); } catch (_) { /* storage blocked: this visit only */ }
+  }
+  function showSettings() {
+    document.querySelectorAll('#sideSet button').forEach((b) => b.classList.toggle('on', b.dataset.side === settings.side));
+  }
+  document.querySelectorAll('#sideSet button').forEach((b) => {
+    b.onclick = () => { settings.side = b.dataset.side; saveSettings(); showSettings(); };
+  });
+  showSettings();
+
   // ===================================================================
   // Starting, restarting and ending a game
   // ===================================================================
@@ -121,6 +139,12 @@
     }
     if (sim) {
       ui.preview = previewPlan();
+      // Layout follows the screen every frame, so rotating the phone just
+      // redraws the same game the other way round. Nothing in the game
+      // state depends on the layout.
+      const vertical = portraitQuery.matches;
+      if (vertical !== renderer.vertical) { renderer.vertical = vertical; document.documentElement.classList.toggle('vmap', vertical); }
+      renderer.side = settings.side;
       renderer.draw(sim, ui);
       updateKpis();
       updateRadio();
@@ -441,7 +465,7 @@
   function hitStation(p) {
     // The ring itself, or the station's name, dots and labels column.
     return renderer.hits.stations.find((h) => Math.hypot(p.x - h.x, p.y - h.y) <= h.r ||
-      (Math.abs(p.x - h.x) <= 22 && (p.y < 120 || p.y > 262)));
+      h.areas.some((r) => p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h));
   }
 
   // On touch screens the map scrolls with the page like anything else, and
@@ -496,6 +520,10 @@
 
   canvas.addEventListener('pointerleave', () => showTip(null, ''));
 
+  // Rotating the phone mid-drag would leave a half-drawn box in the old
+  // layout's coordinates: drop it. The game itself carries on untouched.
+  addEventListener('resize', () => { ui.box = null; drag = null; showTip(null, ''); });
+
   /** Mouse tooltip next to the pointer; empty html hides it. */
   function showTip(e, html) {
     const tip = $('tip');
@@ -511,7 +539,8 @@
   function explainStation(sim, st) {
     const v = renderer.platformView(sim, st);
     let t = '<b>' + esc(st.name) + '</b><br>';
-    if (v.counts) t += 'Dots: riders waiting (one dot = ' + sim.cfg.ui.dotsPerRider + '), eastbound above the line, westbound below. Red dots: more than half a train is waiting.';
+    const where = renderer.vertical ? '"↓" row eastbound (down the map), "↑" row westbound' : 'eastbound above the line, westbound below';
+    if (v.counts) t += 'Dots: riders waiting (one dot = ' + sim.cfg.ui.dotsPerRider + '), ' + where + '. Red dots: more than half a train is waiting.';
     else t += 'Crowding hidden (hard mode). Tap to ask staff; they answer after a delay with a rough count.';
     return t + '<br>Tap for recent dwells.';
   }

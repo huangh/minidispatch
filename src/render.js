@@ -2,7 +2,9 @@
  * render.js: draws the line map on a <canvas>. Read-only: it looks at the
  * sim and the UI state (selection, hover) and paints; it never changes them.
  *
- * Layout of the map (logical units; the canvas is scaled to fit):
+ * Two layouts, picked every frame so a phone can rotate mid-game:
+ *
+ * HORIZONTAL (wide screens, phones held sideways). Logical 1000 x 360:
  *
  *   y  22        station names
  *   y  54..104   eastbound riders waiting (dots, one per CONFIG.ui.dotsPerRider)
@@ -16,6 +18,24 @@
  *   y 276..326   westbound riders waiting
  *   y 346         hard-mode station labels
  *
+ * VERTICAL (phones held upright). Logical 460 x 760. The line runs down
+ * one side (left by default, or right: a setting on the start screen);
+ * the west end is at the top, so eastbound trains run DOWN and westbound
+ * trains run UP. Columns, for the line on the left (mirrored for right):
+ *
+ *   x  22   brackets between eastbound (down) trains, gap labels
+ *   x  55   status tags of eastbound trains
+ *   x 116   eastbound trains (nose pointing down)
+ *   x 150   the line, with run times
+ *   x 184   westbound trains (nose pointing up)
+ *   x 245   status tags of westbound trains
+ *   x 278   brackets between westbound trains
+ *   x 308+  station name, then the waiting riders: "↓" eastbound, "↑" westbound
+ *
+ * Everything that sits "beside the line" is placed with P(along, offset):
+ * along = position along the line, offset = signed distance from it
+ * (negative = the eastbound side). Text is always drawn upright.
+ *
  * Trains turning around at a terminal are drawn just past the end of the
  * line so they don't sit on top of trains arriving behind them.
  *
@@ -26,21 +46,39 @@
   const MD = (root.MD = root.MD || {});
   const { fmt } = MD.util;
 
-  const W = 1000, H = 360;     // logical canvas size
-  const LEFT = 100, RIGHT = 900; // x of first and last station
-  const LY = 190;              // y of the line
-  const TY = 24;               // train offset from the line
-  const BY = 62;               // bracket offset from the line
+  // Horizontal layout (logical units; the canvas is scaled to fit).
+  const HZ = {
+    W: 1000, H: 360,
+    start: 100, end: 900, // x of first and last station
+    line: 190,            // y of the line
+    train: 24,            // train offset from the line
+    tag: 46,              // status tag offset
+    bracket: 62,          // bracket offset
+    siding: 30,           // how far past the end a turning train sits
+  };
+  // Vertical layout.
+  const VT = {
+    W: 460, H: 820,
+    start: 64, end: 760,  // y of first and last station
+    line: 150,            // x of the line (line on the left; mirrored for right)
+    train: 34, tag: 95, bracket: 128, siding: 32,
+    names: 308,           // x where station names start
+  };
 
   class Renderer {
     constructor(canvas) {
       this.canvas = canvas;
       this.ctx = canvas.getContext('2d');
       this.hits = { trains: [], stations: [] };
+      this.vertical = false; // set by the UI each frame (portrait phones)
+      this.side = 'left';    // vertical layout: which side the line runs down
       this.readColors();
       // Re-read colours when the OS switches light/dark.
       matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => this.readColors());
     }
+
+    /** Current layout constants. */
+    get L() { return this.vertical ? VT : HZ; }
 
     /** Pull colours from CSS custom properties so styling lives in CSS. */
     readColors() {
@@ -55,32 +93,51 @@
 
     /** Match the canvas backing store to its CSS size and screen density. */
     resize() {
+      const { W, H } = this.L;
+      // The CSS height follows the layout's shape (set here, not in CSS,
+      // because the shape changes when the phone rotates).
       const r = this.canvas.getBoundingClientRect();
+      const cssH = Math.round((r.width * H) / W);
+      if (this.canvas.style.height !== cssH + 'px') this.canvas.style.height = cssH + 'px';
       const dpr = window.devicePixelRatio || 1;
-      const w = Math.round(r.width * dpr), h = Math.round((r.width * H / W) * dpr);
+      const w = Math.round(r.width * dpr), h = Math.round(cssH * dpr);
       if (this.canvas.width !== w || this.canvas.height !== h) { this.canvas.width = w; this.canvas.height = h; }
       this.scale = w / W;
     }
 
     /** Convert a mouse event to logical map coordinates. */
     toMap(ev) {
-      const r = this.canvas.getBoundingClientRect();
+      const r = this.canvas.getBoundingClientRect(), { W, H } = this.L;
       return { x: ((ev.clientX - r.left) / r.width) * W, y: ((ev.clientY - r.top) / r.height) * H };
     }
 
-    /** x position of a (fractional) station index along the line. */
-    X(sim, k) {
+    /** Position along the line of a (fractional) station index. */
+    A(sim, k) {
       const xs = sim.line.xs, i = Math.min(xs.length - 2, Math.floor(k));
       const f = xs[i] + (k - i) * (xs[i + 1] - xs[i]);
-      return LEFT + f * (RIGHT - LEFT);
+      return this.L.start + f * (this.L.end - this.L.start);
     }
+    /** Old name, kept for callers that think in x (horizontal layout). */
+    X(sim, k) { return this.A(sim, k); }
+
+    /** Vertical layout: mirror an x for the line-on-the-right setting. */
+    mx(x) { return this.vertical && this.side === 'right' ? VT.W - x : x; }
+
+    /** Canvas point at `along` the line and `off` from it (negative = eastbound side). */
+    P(along, off) {
+      return this.vertical ? { x: this.mx(VT.line + off), y: along } : { x: along, y: HZ.line + off };
+    }
+
+    /** Text alignment that reads "away from the line" on the names side. */
+    get away() { return this.vertical && this.side === 'right' ? 'right' : 'left'; }
 
     /** Where a train at loop position s is drawn. */
     trainXY(sim, s, layover) {
-      const dir = sim.dirOf(s);
-      let x = this.X(sim, sim.lineK(s));
-      if (layover) x += dir === 0 ? -30 : 30; // terminal siding, just past the end
-      return { x, y: dir === 0 ? LY - TY : LY + TY, dir };
+      const dir = sim.dirOf(s), Lc = this.L;
+      let a = this.A(sim, sim.lineK(s));
+      if (layover) a += dir === 0 ? -Lc.siding : Lc.siding; // terminal siding, just past the end
+      const p = this.P(a, dir === 0 ? -Lc.train : Lc.train);
+      return { x: p.x, y: p.y, a, dir };
     }
 
     // =================================================================
@@ -95,7 +152,7 @@
       this.resize();
       const g = this.ctx, c = this.c;
       g.setTransform(this.scale, 0, 0, this.scale, 0, 0);
-      g.clearRect(0, 0, W, H);
+      g.clearRect(0, 0, this.L.W, this.L.H);
       this.hits = { trains: [], stations: [] };
 
       this.drawLine(sim);
@@ -117,11 +174,19 @@
     /** The red line, direction hints and run-time labels. */
     drawLine(sim) {
       const g = this.ctx, c = this.c, N = sim.line.N;
+      const a0 = this.P(this.A(sim, 0), 0), a1 = this.P(this.A(sim, N - 1), 0);
       g.strokeStyle = c.line; g.lineWidth = 12; g.lineCap = 'round';
-      g.beginPath(); g.moveTo(this.X(sim, 0), LY); g.lineTo(this.X(sim, N - 1), LY); g.stroke();
+      g.beginPath(); g.moveTo(a0.x, a0.y); g.lineTo(a1.x, a1.y); g.stroke();
       g.font = '700 10px Jost, system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
-      g.fillStyle = '#fff';
-      sim.line.runs.forEach((r, j) => g.fillText(fmt(r), (this.X(sim, j) + this.X(sim, j + 1)) / 2, LY + 0.5));
+      sim.line.runs.forEach((r, j) => {
+        const m = this.P((this.A(sim, j) + this.A(sim, j + 1)) / 2, 0), label = fmt(r);
+        if (this.vertical) {
+          // the line is narrower than the text: give the label its own pill
+          const w = g.measureText(label).width + 8;
+          g.fillStyle = c.line; roundRect(g, m.x - w / 2, m.y - 7, w, 14, 7); g.fill();
+        }
+        g.fillStyle = '#fff'; g.fillText(label, m.x, m.y + 0.5);
+      });
     }
 
     /**
@@ -129,35 +194,49 @@
      * only shown where there's a camera or a staff report.
      */
     drawStations(sim, ui) {
-      const g = this.ctx, c = this.c, cfg = sim.cfg;
+      const g = this.ctx, c = this.c, cfg = sim.cfg, V = this.vertical;
+      this.hits.stations.drawn = [];
       for (const st of sim.stations) {
-        const x = this.X(sim, st.k);
+        const a = this.A(sim, st.k), ring = this.P(a, 0);
         const terminal = st.k === 0 || st.k === sim.line.N - 1;
         const focus = ui.focus && ui.focus.type === 'station' && ui.focus.id === st.k;
 
+        // Where the name and the riders go.
+        //   horizontal: name above the line, riders above/below by direction
+        //   vertical:   name beside the line, riders under the name
+        const nameAt = V ? { x: this.mx(VT.names), y: a - 12 } : { x: ring.x, y: 22 };
+        const side = this.away;
+
+        // A faint rule from the ring to the name, so it's clear which is which.
+        if (V) {
+          g.strokeStyle = c.rule; g.lineWidth = 1;
+          g.beginPath(); g.moveTo(ring.x, ring.y); g.lineTo(this.mx(VT.names - 6), ring.y); g.stroke();
+        }
+
         // Name.
         g.font = (focus ? '700 ' : '500 ') + '14px Jost, system-ui, sans-serif';
-        g.fillStyle = focus ? c.you : c.ink; g.textAlign = 'center'; g.textBaseline = 'middle';
-        g.fillText(st.name, x, 22);
+        g.fillStyle = focus ? c.you : c.ink; g.textAlign = V ? side : 'center'; g.textBaseline = 'middle';
+        g.fillText(st.name, nameAt.x, nameAt.y);
         // Yard marker on levels that start with every train in the depot.
         if (sim.level.startEmpty && st.k === sim.yard) {
           g.font = '600 10px Jost, system-ui, sans-serif'; g.fillStyle = c.mute;
-          g.fillText('▲ YARD', x, 40);
+          if (V) { g.textAlign = side === 'left' ? 'right' : 'left'; g.fillText('▲ YARD', this.mx(VT.W - 6), nameAt.y); }
+          else g.fillText('▲ YARD', ring.x, 40);
         }
 
         // Ring.
-        g.beginPath(); g.arc(x, LY, terminal ? 11 : 9, 0, Math.PI * 2);
+        g.beginPath(); g.arc(ring.x, ring.y, terminal ? 11 : 9, 0, Math.PI * 2);
         g.fillStyle = c.stn; g.fill();
         g.lineWidth = focus ? 4 : 3; g.strokeStyle = focus ? c.you : c.ink; g.stroke();
 
         // What the player is allowed to see of the platform.
         const view = this.platformView(sim, st);
-        this.hits.stations.drawn = this.hits.stations.drawn || [];
         this.hits.stations.drawn[st.k] = view.counts ? view.counts.slice() : null; // what the map shows (tests)
         if (view.counts) {
           for (let dir = 0; dir < 2; dir++) {
             if ((dir === 0 && st.k === sim.line.N - 1) || (dir === 1 && st.k === 0)) continue; // no service that way
-            this.drawQueue(x, dir, view.counts[dir], view.alpha, cfg);
+            if (V) this.drawQueueV(a, dir, view.counts[dir], view.alpha, cfg);
+            else this.drawQueue(ring.x, dir, view.counts[dir], view.alpha, cfg);
           }
         }
         // Hard-mode labels: camera, report age, asking, unknown.
@@ -170,9 +249,14 @@
           else if (st.report) label = Math.max(0, Math.round((sim.t - st.report.t) / 60)) + 'm old';
           else label = '?';
           g.fillStyle = st.asking ? c.you : c.mute;
-          g.fillText(label, x, 346);
+          if (V) { g.textAlign = side; g.fillText(label, this.mx(VT.names), a + 8); }
+          else { g.textAlign = 'center'; g.fillText(label, ring.x, 346); }
         }
-        this.hits.stations.push({ id: st.k, x, y: LY, r: 16, top: 0, bottom: H });
+        // Tap areas: the ring, plus the name-and-riders block.
+        const areas = V
+          ? [{ x: Math.min(this.mx(VT.names - 8), this.mx(VT.W)), y: a - 24, w: VT.W - VT.names + 8, h: 50 }]
+          : [{ x: ring.x - 22, y: 0, w: 44, h: 120 }, { x: ring.x - 22, y: 262, w: 44, h: HZ.H - 262 }];
+        this.hits.stations.push({ id: st.k, x: ring.x, y: ring.y, r: 16, areas });
       }
     }
 
@@ -207,6 +291,33 @@
       g.globalAlpha = 1;
     }
 
+    /**
+     * Vertical layout: riders waiting, under the station name. "↓" row =
+     * eastbound (riding down the map), "↑" = westbound. Dots fill rows of
+     * 6, then the exact number.
+     */
+    drawQueueV(a, dir, count, alpha, cfg) {
+      const g = this.ctx, c = this.c;
+      const dots = Math.min(cfg.ui.maxDots, Math.ceil(count / cfg.ui.dotsPerRider));
+      const crowded = count > cfg.trains.capacity * 0.5;
+      // Each block reads left to right ("↓ ●●● 12") whichever side the
+      // line is on; only where the two blocks sit is mirrored.
+      const BW = 76, lx = VT.names + (dir === 0 ? 0 : BW);
+      const x0 = this.vertical && this.side === 'right' ? VT.W - lx - BW : lx;
+      const y0 = a + 4;
+      g.globalAlpha = alpha;
+      g.fillStyle = c.mute; g.font = '700 11px Jost, system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+      g.fillText(dir === 0 ? '↓' : '↑', x0 + 4, y0 + 2);
+      g.fillStyle = crowded ? c.bad : c.ink;
+      for (let i = 0; i < dots; i++) {
+        const cx = x0 + 14 + (i % 6) * 7, cy = y0 + 2 + Math.floor(i / 6) * 7;
+        g.beginPath(); g.arc(cx, cy, 2.6, 0, Math.PI * 2); g.fill();
+      }
+      g.textAlign = 'left';
+      g.fillText(String(count), x0 + 14 + Math.min(6, Math.max(1, dots)) * 7 + 2, y0 + 2);
+      g.globalAlpha = 1;
+    }
+
     /** Dashed outline where a badly late train should be. */
     drawGhosts(sim) {
       const g = this.ctx, c = this.c;
@@ -214,7 +325,9 @@
       for (const tr of sim.active()) {
         if (Math.abs(sim.lateness(tr)) < sim.cfg.ui.lateWarn) continue;
         const p = this.trainXY(sim, sim.scheduledS(tr));
-        roundRect(g, p.x - 22, p.y - 10, 44, 20, 4); g.stroke();
+        if (this.vertical) roundRect(g, p.x - 10, p.y - 18, 20, 37, 4);
+        else roundRect(g, p.x - 22, p.y - 10, 44, 20, 4);
+        g.stroke();
       }
       g.setLineDash([]);
     }
@@ -229,16 +342,17 @@
         const a = this.trainXY(sim, tr.s, sim.atTerminal(tr)), b = this.trainXY(sim, lead.s, sim.atTerminal(lead));
         if (a.dir !== b.dir) continue; // pair spans a terminal: skip
         const col = gap > sim.goal ? c.bad : gap > Hs * u.gapWarn || gap < Hs * u.gapTight ? c.late : c.ok;
-        const y = a.dir === 0 ? LY - BY : LY + BY, tick = a.dir === 0 ? 5 : -5;
+        const sgn = a.dir === 0 ? -1 : 1, off = sgn * this.L.bracket, tick = -sgn * 5; // ticks point at the line
+        const p1 = this.P(a.a, off + tick), p2 = this.P(a.a, off), p3 = this.P(b.a, off), p4 = this.P(b.a, off + tick);
         g.strokeStyle = col; g.lineWidth = 1.5;
-        g.beginPath(); g.moveTo(a.x, y + tick); g.lineTo(a.x, y); g.lineTo(b.x, y); g.lineTo(b.x, y + tick); g.stroke();
-        g.fillStyle = col; g.font = '700 11px Jost, system-ui, sans-serif'; g.textAlign = 'center';
-        g.textBaseline = 'middle';
+        g.beginPath(); g.moveTo(p1.x, p1.y); g.lineTo(p2.x, p2.y); g.lineTo(p3.x, p3.y); g.lineTo(p4.x, p4.y); g.stroke();
+        g.font = '700 11px Jost, system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
         // label sits on a small background so it stays readable over dots
-        const tx = (a.x + b.x) / 2, ty = y - (a.dir === 0 ? 8 : -8), label = fmt(gap);
+        // (horizontal: just outside the bracket; vertical: on it)
+        const t = this.P((a.a + b.a) / 2, off + (this.vertical ? 0 : sgn * 8)), label = fmt(gap);
         const w = g.measureText(label).width + 6;
-        g.fillStyle = this.c.bg; g.fillRect(tx - w / 2, ty - 7, w, 14);
-        g.fillStyle = col; g.fillText(label, tx, ty);
+        g.fillStyle = this.c.bg; g.fillRect(t.x - w / 2, t.y - 7, w, 14);
+        g.fillStyle = col; g.fillText(label, t.x, t.y);
       }
     }
 
@@ -262,68 +376,81 @@
       //   [ (id)  load ]>    id in a white disc at the back,
       //                      riders on board in the middle,
       //                      white bar along the bottom = how full.
+      // In the vertical layout the same body stands upright (nose down for
+      // eastbound, up for westbound) and the bar runs along its side.
       const fill = stuck ? c.dead : c.line;
-      const f = dir === 0 ? 1 : -1; // +1 nose to the right, -1 nose to the left
+      const f = dir === 0 ? 1 : -1; // +1 nose forward along the line (right / down), -1 backward
+      const V = this.vertical;
+      // pt(u, v): u along the direction of travel axis, v across it
+      const pt = (u, v) => (V ? [x + v, y + u] : [x + u, y + v]);
       g.fillStyle = fill;
       g.beginPath();
-      g.moveTo(x - 22 * f, y - 10); g.lineTo(x + 15 * f, y - 10); g.lineTo(x + 23 * f, y);
-      g.lineTo(x + 15 * f, y + 10); g.lineTo(x - 22 * f, y + 10);
+      // (a little shorter upright, so close trains don't touch on a phone)
+      const bk = V ? 18 : 22, ns = V ? 19 : 23;
+      [[-bk * f, -10], [(ns - 8) * f, -10], [ns * f, 0], [(ns - 8) * f, 10], [-bk * f, 10]].forEach(([u, v], i) => { const q = pt(u, v); if (i) g.lineTo(q[0], q[1]); else g.moveTo(q[0], q[1]); });
       g.closePath(); g.fill();
       if (!stuck && Math.abs(late) >= cfg.ui.lateWarn) { g.strokeStyle = c.late; g.lineWidth = 3; g.stroke(); }
 
-      const cap = cfg.trains.capacity, n = tr.riders.length;
-      g.fillStyle = 'rgba(255,255,255,0.35)'; g.fillRect(x - 20, y + 5, 36, 3);
-      g.fillStyle = n >= cap ? '#ffd9a0' : '#fff'; g.fillRect(f === 1 ? x - 20 : x + 16 - 36 * Math.min(1, n / cap), y + 5, 36 * Math.min(1, n / cap), 3);
+      const cap = cfg.trains.capacity, n = tr.riders.length, full = Math.min(1, n / cap);
+      const bar = (u0, len, col) => { g.fillStyle = col; const q = pt(u0, 5); if (V) g.fillRect(q[0], q[1], 3, len); else g.fillRect(q[0], q[1], len, 3); };
+      const bl = bk + ns - 9; // bar length
+      bar(-bk + 2, bl, 'rgba(255,255,255,0.35)');
+      bar(f === 1 ? -bk + 2 : -bk + 2 + bl * (1 - full), bl * full, n >= cap ? '#ffd9a0' : '#fff');
 
       // Train number in a disc at the back.
-      const bx = x - 13 * f;
-      g.beginPath(); g.arc(bx, y - 1, 7, 0, Math.PI * 2); g.fillStyle = '#fff'; g.fill();
+      const [bx, by] = pt(-(bk - 9) * f, -1);
+      g.beginPath(); g.arc(bx, by, 7, 0, Math.PI * 2); g.fillStyle = '#fff'; g.fill();
       g.fillStyle = fill; g.font = '700 10px Jost, system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
-      g.fillText(String(tr.id), bx, y - 0.5);
+      g.fillText(String(tr.id), bx, by + 0.5);
       // Riders on board.
+      const [lx, ly] = pt(5 * f, V ? -1.5 : -1);
       g.fillStyle = '#fff'; g.font = '700 11px Jost, system-ui, sans-serif';
-      g.fillText(String(n), x + 5 * f, y - 1);
+      g.fillText(String(n), lx, ly);
 
       // Selection outline.
+      const bw = V ? 30 : 56, bh = V ? 48 : 30;
       if (sel) {
         g.strokeStyle = c.you; g.lineWidth = 2.5; g.setLineDash([5, 3]); g.lineDashOffset = -(ui.now / 60) % 8;
-        roundRect(g, x - 28, y - 15, 56, 30, 8); g.stroke(); g.setLineDash([]);
+        roundRect(g, x - bw / 2, y - bh / 2, bw, bh, 8); g.stroke(); g.setLineDash([]);
       }
 
       // Status tag on the outer side, most important first:
       // breakdown > command preview > pending hold > express > running hold
       // > waiting at a signal > dwell counter / departure countdown.
-      const ty = y + out * 22;
+      // Tag position: just outside the train, away from the line.
+      const tp = this.trainXY(sim, tr.s, sim.atTerminal(tr));
+      const tq = this.P(tp.a, out * this.L.tag);
+      const tx = V ? tq.x : x, ty = V ? tq.y : y + out * 22;
       this.lastTag = null; // tag() records its text here for the tests
       if (stuck && tr.incident) {
         const inc = tr.incident;
-        if (!inc.revealed) this.badge(x + 26, y + out * 12, '?', c.late);
-        else this.tag(x, ty, '~' + fmt(Math.max(0, inc.start + inc.estimate - sim.t)), c.bad, true);
+        if (!inc.revealed) { const q = V ? this.P(tp.a - 20, out * (this.L.train + 14)) : { x: x + 26, y: y + out * 12 }; this.badge(q.x, q.y, '?', c.late); }
+        else this.tag(tx, ty, '~' + fmt(Math.max(0, inc.start + inc.estimate - sim.t)), c.bad, true);
       } else if (ui.preview && ui.preview.has(tr.id)) {
-        this.tag(x, ty, ui.preview.get(tr.id), c.you, false); // e.g. "+0:30" or "skip 2"
+        this.tag(tx, ty, ui.preview.get(tr.id), c.you, false); // e.g. "+0:30" or "skip 2"
       } else if (tr.pendingHold > 0) {
-        this.tag(x, ty, 'hold +' + fmt(tr.pendingHold), c.you, false);
+        this.tag(tx, ty, 'hold +' + fmt(tr.pendingHold), c.you, false);
       } else if (tr.skipLeft > 0) {
-        this.tag(x, ty, 'express: skip ' + tr.skipLeft, c.exp, true);
+        this.tag(tx, ty, 'express: skip ' + tr.skipLeft, c.exp, true);
       } else if (tr.mode !== 'run' && tr.holdTotal > 0) {
         // held by the player: hold time still to run (at a station the hold
         // starts once riders have finished moving)
         this.holdRing(x, y, tr);
         const left = tr.mode === 'dwell' ? tr.holdLeft : tr.depAt - sim.t;
-        this.tag(x, ty, 'held ' + fmt(left), c.you, true);
+        this.tag(tx, ty, 'held ' + fmt(left), c.you, true);
       } else if (tr.mode === 'run' && tr.atSignal) {
         // stopped on the track because the train ahead is too close
-        this.tag(x, ty, 'signal', c.bad, false);
+        this.tag(tx, ty, 'signal', c.bad, false);
       } else if (tr.mode === 'dwell') {
         // dwell counter: time since the doors opened
-        this.tag(x, ty, fmt(tr.doorT), c.mute, false);
+        this.tag(tx, ty, fmt(tr.doorT), c.mute, false);
       } else if (tr.mode === 'layover') {
-        this.tag(x, ty, 'dep ' + fmt(tr.depAt - sim.t), c.mute, false);
+        this.tag(tx, ty, 'dep ' + fmt(tr.depAt - sim.t), c.mute, false);
       }
 
       // Hit box for taps, plus what was drawn (the UI tests compare these
       // numbers with the sim to make sure the picture tells the truth).
-      this.hits.trains.push({ id: tr.id, x, y, w: 56, h: 30, load: n, tag: this.lastTag, selected: sel });
+      this.hits.trains.push({ id: tr.id, x, y, w: bw, h: bh, load: n, tag: this.lastTag, selected: sel });
     }
 
     /** Blue ring that drains as a hold counts down. */
@@ -370,5 +497,5 @@
   }
 
   MD.Renderer = Renderer;
-  MD.MAP = { W, H };
+  MD.MAP = { HZ, VT };
 })(window);

@@ -44,7 +44,9 @@
       blurb: 'Early morning. Trains leave the depot one by one; a small hiccup later.',
       startEmpty: true,
       demandRamp: [[0, 0.25], [20 * 60, 0.6], [45 * 60, 1.0]],
-      config: { shift: { clockStart: 5 * 3600 + 30 * 60, warmup: 0 } },
+      // 1-star limit is loose: where the yard is changes how bad the
+      // breakdown gets, and doing nothing should still earn 1 star.
+      config: { shift: { clockStart: 5 * 3600 + 30 * 60, warmup: 0 }, score: { headwayTiers: [2.8, 1.8, 1.65] } },
       events: [
         { type: 'breakdown', at: 32 * 60, train: 1, duration: 3 * 60, revealAfter: 60,
           cause: 'Door fault', estimateError: 0.3 },
