@@ -87,7 +87,7 @@
       this.c = {
         bg: v('--bg'), ink: v('--ink'), mute: v('--mute'), rule: v('--rule'), card: v('--card'),
         line: v('--line'), late: v('--late'), bad: v('--bad'), ok: v('--ok'), you: v('--you'),
-        dead: v('--dead'), stn: v('--stn'), exp: v('--exp'),
+        dead: v('--dead'), stn: v('--stn'), exp: v('--exp'), turn: v('--turn'),
       };
     }
 
@@ -359,7 +359,14 @@
     /** One train with all its state badges. */
     drawTrain(sim, tr, ui) {
       const g = this.ctx, c = this.c, cfg = sim.cfg;
-      const { x, y, dir } = this.trainXY(sim, tr.s, sim.atTerminal(tr)); // turning trains sit on a siding past the end
+      let { x, y, dir } = this.trainXY(sim, tr.s, sim.atTerminal(tr)); // turning trains sit on a siding past the end
+      if (tr.turning === 'cross') {
+        // Short turn: slide across the line to the opposite platform. The
+        // nose already points the new way.
+        const done = Math.max(0, Math.min(1, 1 - tr.turnLeft / sim.cfg.shortTurn.reverseSeconds));
+        const q = this.trainXY(sim, sim.acrossFrom(tr.stopP));
+        x += (q.x - x) * done; y += (q.y - y) * done; dir = q.dir;
+      }
       const late = sim.lateness(tr);
       const stuck = sim.t < tr.stuckUntil;
       const sel = ui.selected.has(tr.id);
@@ -415,7 +422,7 @@
       }
 
       // Status tag on the outer side, most important first:
-      // breakdown > command preview > pending hold > express > running hold
+      // breakdown > command preview > short turn > pending hold > express > running hold
       // > waiting at a signal > dwell counter / departure countdown.
       // Tag position: just outside the train, away from the line.
       const tp = this.trainXY(sim, tr.s, sim.atTerminal(tr));
@@ -428,6 +435,10 @@
         else this.tag(tx, ty, '~' + fmt(Math.max(0, inc.start + inc.estimate - sim.t)), c.bad, true);
       } else if (ui.preview && ui.preview.has(tr.id)) {
         this.tag(tx, ty, ui.preview.get(tr.id), c.you, false); // e.g. "+0:30" or "skip 2"
+      } else if (tr.turning) {
+        this.tag(tx, ty, MD.turnStatus(sim, tr), c.turn, true); // short turn under way
+      } else if (tr.turnAt !== null) {
+        this.tag(tx, ty, MD.turnStatus(sim, tr), c.turn, false); // short turn ordered
       } else if (tr.pendingHold > 0) {
         this.tag(tx, ty, 'hold +' + fmt(tr.pendingHold), c.you, false);
       } else if (tr.skipLeft > 0) {

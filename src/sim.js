@@ -323,7 +323,7 @@
       this.tiers = cfg.score.headwayTiers.map((f) => Math.ceil((this.line.H * f) / step) * step);
       this.goal = this.tiers[this.tiers.length - 1];
       this.lastDep = this.line.stations.map(() => [null, null]); // last serving departure per platform side
-      this.lastDepTr = this.line.stations.map(() => [null, null]); // ...and the train that made it
+      this.lastDepTr = this.line.stations.map(() => [null, null]); // ...and the timetable slot (phase) of the train that made it
       this.headways = [];     // scored headways: { t, station, dir, train, hw }
       // Made-up history of typical boardings and alightings (see buildHistory).
       this.history = buildHistory(cfg, this.line, level);
@@ -396,6 +396,7 @@
           deployAt: null, // depot levels: when the train appears at the terminal
           deployedAt: -Infinity, // when it came out of the depot (-Infinity = started on the line)
           entryS: 0,      // depot levels: loop stop where it enters service
+          turnAt: null, turning: null, turnLeft: 0, turnWait: 0, putOff: 0, // short turn (see shortturn.js)
           skipLeft: 0,    // express: intermediate stations still to run through
           walkOn: [],     // riders who reached the platform while this train stood there
           atSignal: false,// running but stopped behind the train ahead
@@ -570,6 +571,9 @@
       const d = this.cfg.dwell;
       const q = this.platformQueue(tr);
       const moves = tr.toAlight.length * d.alightBase + Math.min(q.length + tr.walkOn.length, this.cfg.trains.capacity - tr.riders.length) * d.boardBase;
+      if (tr.turning) { // short turn: when it reaches the other platform
+        return this.t + (tr.turning === 'cross' ? tr.turnLeft : Math.max(0, d.minDwell - tr.doorT, tr.toAlight.length * d.alightBase) + this.cfg.shortTurn.reverseSeconds);
+      }
       const natural = Math.max(d.minDwell - tr.doorT, moves) + (tr.closeLeft || d.closeTime);
       return this.t + Math.min(natural, Math.max(0, d.max - tr.doorT) + d.closeTime) + tr.holdLeft;
     }
@@ -602,7 +606,7 @@
         // to its doors instead of joining the platform crowd (so dots don't
         // pop up and vanish). If the doors close first, they join the
         // platform then (see depart).
-        if (here) here.walkOn.push(r); else st.queue[r.dir].push(r);
+        if (here && !here.turning) here.walkOn.push(r); else st.queue[r.dir].push(r);
       }
 
       // 2. Scripted level events (breakdowns, surges).
@@ -620,6 +624,10 @@
       for (const tr of this.trains) {
         if (tr.mode === 'depot' && t >= tr.deployAt) this.tryDeploy(tr);
       }
+
+      // 4b. Short turns under way. Done before sorting, because a finished
+      //     turn changes the order of the trains.
+      this.updateTurns(dt);
 
       // 5. Trains. Sort once so every train can see the one ahead.
       const ord = this.order();
@@ -688,7 +696,7 @@
         // the map.
         const lead = this.leader(tr, ord);
         const room = this.gapDist(tr, lead) - this.cfg.trains.minGapSeconds;
-        const adv = Math.min(dt, room);
+        const adv = Math.min(dt, room, this.roomToCrossing(tr)); // ...and clear of a train crossing over (short turn)
         tr.atSignal = adv <= 0;
         if (adv <= 0) return; // waiting at a signal (too close to the train ahead)
         const d = this.distOf(tr.s) + adv;
@@ -714,6 +722,10 @@
           pending = false;
         }
         if (stuck) return; // doors stay open while the train can't move
+        if (tr.turning) { // short turn: once empty, updateTurns takes over
+          if (tr.turning === 'empty' && !pending && tr.doorT >= d.minDwell) tr.turning = 'wait';
+          return;
+        }
         if (pending || tr.doorT < d.minDwell) { tr.closeLeft = d.closeTime; return; }
         // Natural dwell is over. A player hold keeps the doors open now.
         if (tr.holdLeft > 0) { tr.holdLeft = Math.max(0, tr.holdLeft - dt); return; }
@@ -755,7 +767,7 @@
       // Boarding order: the platform crowd first, then riders who walked
       // up while the train was standing here.
       const next = () => (q.length ? q : tr.walkOn);
-      const hasWork = () => tr.toAlight.length > 0 || ((q.length > 0 || tr.walkOn.length > 0) && tr.riders.length < cap);
+      const hasWork = () => tr.toAlight.length > 0 || (!tr.turning && (q.length > 0 || tr.walkOn.length > 0) && tr.riders.length < cap);
       if (!hasWork()) { tr.flow = 0; return false; }
       tr.flow += dt;
       while (hasWork()) {
@@ -773,10 +785,13 @@
     alightOne(tr, r) {
       const i = tr.riders.indexOf(r);
       if (i >= 0) tr.riders.splice(i, 1);
+      tr.stopAlight++;
+      // Short turn: riders who aren't there yet go back to waiting.
+      const past = r.carriedPast !== null && r.carriedPast !== undefined;
+      if (tr.turning && r.d !== this.stationOf(tr.stopP) && !past) { this.putOffOne(tr, r); return; }
       r.tX = this.t;
       // Carried past their stop by an express: they still have to get back.
-      if (r.carriedPast !== null && r.carriedPast !== undefined) r.penalty = this.cfg.express.carriedPastPenalty;
-      tr.stopAlight++;
+      if (past) r.penalty = this.cfg.express.carriedPastPenalty;
     }
 
     /** Everyone still due to get off does so at once. */
@@ -809,7 +824,7 @@
       // Express: pass straight through this station without stopping.
       // Riders who wanted to get off here stay on and get off at the next
       // stop the train makes (they are marked as carried past).
-      if (!terminal && tr.skipLeft > 0) {
+      if (!terminal && tr.skipLeft > 0 && tr.turnAt !== p) {
         tr.skipLeft--;
         let carried = 0;
         for (const r of tr.riders) if (r.d === k) { r.carriedPast = k; carried++; }
@@ -843,8 +858,8 @@
         tr.mode = 'dwell';
         tr.holdLeft = tr.pendingHold;
       }
-      tr.holdTotal = tr.pendingHold;
-      tr.pendingHold = 0;
+      if (tr.turnAt === p) this.beginTurn(tr); // short turn: everybody off; a hold waits until after the turn
+      else { tr.holdTotal = tr.pendingHold; tr.pendingHold = 0; }
       this.emit('arrive', { train: tr.id, station: k, dir: this.dirOf(p), load: tr.riders.length, toAlight: tr.toAlight.length,
         waiting: this.platformQueue(tr).length, late: Math.round(this.lateness(tr)) });
     }
@@ -884,7 +899,7 @@
       const unserved = prev === null ? 0 : this.unservedSlots(k, dir0, this.lastDepTr[k][dir0], tr) * this.line.H;
       if (prev !== null && this.logging) this.headways.push({ t: this.t, station: k, dir: dir0, train: tr.id, hw: this.t - prev - unserved });
       this.lastDep[k][dir0] = this.t;
-      this.lastDepTr[k][dir0] = tr;
+      this.lastDepTr[k][dir0] = { ph: tr.ph }; // a copy: a short turn can hand the train another slot later
       this.emit('depart', { train: tr.id, station: k, dir: dir0, dwell: Math.round(dwell * 10) / 10,
         on: tr.stopBoard, off: tr.stopAlight, load: tr.riders.length, held: tr.holdTotal, headway: prev === null ? null : Math.round(this.t - prev) });
       tr.mode = 'run';
@@ -906,7 +921,7 @@
         // breakdown should always matter.
         const { SEG, L } = this.line;
         const toEnd = (o) => (o.s <= SEG ? SEG - o.s : L - o.s); // stops left before turning around
-        const ok = (o) => o.mode !== 'depot' && o.mode !== 'layover' && toEnd(o) >= (e.minStopsToEnd ?? 2.5);
+        const ok = (o) => !o.turning && o.mode !== 'depot' && o.mode !== 'layover' && toEnd(o) >= (e.minStopsToEnd ?? 2.5);
         let tr;
         if (e.train === 'lagging') {
           // the train with the biggest gap ahead of it, so the stall
@@ -955,7 +970,9 @@
      * Returns the plan actually applied: [{ train, amount }].
      */
     applyCommand(cmd, ids, amount) {
-      const plan = this.planCommand(cmd, ids, amount);
+      let plan = this.planCommand(cmd, ids, amount);
+      if (cmd.type === 'turn') plan = plan.filter((x) => this.turnTrain(this.trains[x.train - 1], x.amount)); // amount = loop stop
+      if (!plan.length) return plan;
       for (const { train, amount: a } of plan) {
         const tr = this.trains[train - 1];
         if (cmd.type === 'hold') this.holdTrain(tr, a);
@@ -963,7 +980,7 @@
         else if (cmd.type === 'release') this.releaseTrain(tr);
       }
       const stops = (n) => n + ' stop' + (n === 1 ? '' : 's');
-      const text = cmd.type === 'hold'
+      const text = cmd.type === 'turn' ? this.turnOrderText(plan) : cmd.type === 'hold'
         ? 'You: hold ' + plan.map((x) => 'train ' + x.train + ' +' + fmt(x.amount)).join(', ') + '.'
         : cmd.type === 'express'
           ? 'You: express ' + plan.map((x) => 'train ' + x.train).join(', ') + ', skipping the next ' + stops(plan[0] ? plan[0].amount : 0) + '.'
@@ -992,7 +1009,7 @@
 
     /** Hold a train: now if it is standing at a stop, else at its next stop. */
     holdTrain(tr, amount) {
-      if (tr.mode === 'dwell') { tr.holdLeft += amount; tr.holdTotal += amount; }
+      if (tr.mode === 'dwell' && !tr.turning) { tr.holdLeft += amount; tr.holdTotal += amount; }
       else if (tr.mode === 'layover' || tr.mode === 'depot') { tr.depAt += amount; tr.holdTotal += amount; tr.holdLeft = tr.depAt - Math.max(this.t, tr.baseDepAt); }
       else tr.pendingHold += amount;
     }
@@ -1011,8 +1028,9 @@
       tr.skipLeft = Math.min(stops, ahead);
     }
 
-    /** Cancel any hold or express on a train. */
+    /** Cancel any hold, express or short turn (unless it has begun) on a train. */
     releaseTrain(tr) {
+      if (!tr.turning) tr.turnAt = null;
       tr.skipLeft = 0;
       tr.pendingHold = 0;
       tr.holdLeft = 0;
@@ -1062,19 +1080,24 @@
      */
     metrics() {
       const t = this.t, sc = this.cfg.score;
-      let n = 0, wait = 0, ride = 0, waitingNow = 0;
+      let n = 0, wait = 0, ride = 0, waitingNow = 0, putOff = 0, putOffWait = 0;
       for (let i = 0; i < this.nextRider; i++) {
         const r = this.riders[i];
         if (r.tB === null) waitingNow++;
         if (r.tA < 0) continue;
         n++;
-        wait += (r.tB === null ? t : r.tB) - r.tA;
+        // rode = riding time before a short turn put this rider off (else 0)
+        const rode = r.rode || 0;
+        wait += (r.tB === null ? t : r.tB) - r.tA - rode;
+        ride += rode;
+        if (r.offT !== undefined) { putOff++; putOffWait += (r.tB === null ? t : r.tB) - r.offT; }
         if (r.tB !== null) ride += (r.tX === null ? t : r.tX) - r.tB + (r.penalty || 0);
       }
       return {
         riders: n,
         waitingNow,                                   // everyone not yet on a train
         onPlatforms: this.stations.reduce((a, st) => a + st.queue[0].length + st.queue[1].length, 0), // what the map shows
+        putOff, putOffWait: putOff ? putOffWait / putOff : 0, // riders put off by short turns, and their average extra wait (s)
         waitMin: wait / 60,
         rideMin: ride / 60,
         avgWait: n ? wait / n : 0,
@@ -1166,7 +1189,8 @@
      * would do to the gaps, before you commit to it.
      *
      * @param tr       the train
-     * @param adj      { hold: seconds } or { skip: stops } or null (no new order)
+     * @param adj      { hold: seconds }, { skip: stops }, { turn: loop stop } or null (no new order).
+     *                 Short turn estimates also pass { slot, crowd }: see departures() in shortturn.js
      * @param before   Map loopStopAbs -> departure time of the train in front
      *                 (the last train to serve that platform before this one),
      *                 used to guess how many riders will be waiting
@@ -1181,6 +1205,10 @@
       let skip = adj && adj.skip !== undefined ? adj.skip : tr.skipLeft;
       if (tr.mode === 'depot') return out;
       let p, t;
+      // Short turn: the stop where this train turns back (null = none).
+      let turnP = adj && adj.turn !== undefined ? adj.turn : tr.turnAt;
+      let step = true;     // false = already at stop p, no run to get there
+      let crossed = false; // true once the projection has turned back
       // Seconds still lost to a breakdown: the driver's estimate if known.
       const stuckLeft = () => {
         if (this.t >= tr.stuckUntil) return 0;
@@ -1191,6 +1219,9 @@
         p = Math.floor(tr.s + 1e-9);
         t = this.t + stuckLeft() + (cum[p + 1] - this.distOf(tr.s)) - R(p % L); // pretend departure, so t + R(p) = arrival at p+1
         hold += tr.pendingHold;
+      } else if (tr.stopP === turnP) {
+        // turning back right here, or already doing it
+        p = tr.stopP; t = this.t + stuckLeft(); step = false;
       } else {
         // standing at stopP: its departure is the first "stop" we report
         p = tr.stopP;
@@ -1208,19 +1239,34 @@
       let load = known;
       while (out.length < count) {
         const runFrom = p;
-        p += 1;
-        let arr = t + R(runFrom % L);
+        if (step) p += 1;
+        let arr = step ? t + R(runFrom % L) : t;
+        step = true;
         // Signals: can't arrive until the train in front has left and is
         // minGapSeconds down the line.
-        if (before && before.has(p)) arr = Math.max(arr, before.get(p) + this.cfg.trains.minGapSeconds);
+        if (!crossed && before && before.has(p)) arr = Math.max(arr, before.get(p) + this.cfg.trains.minGapSeconds);
         const lp = p % L, k = this.stationOf(lp), dir = this.dirOf(lp);
         const terminal = lp === 0 || lp === SEG;
+        if (p === turnP) {
+          // Short turn: everybody off, change ends, carry on from the
+          // opposite platform. `dep` is when it is out of the way here.
+          const offHere = knownOff.get(k) || 0;
+          const cross = this.cfg.shortTurn.reverseSeconds;
+          const busy = tr.turning === 'cross' ? tr.turnLeft
+            : Math.max(d.minDwell, load * d.riderSeconds('alight', { load: load / 2, capacity: cap, waiting: load / 2 })) + cross;
+          out.push({ p, k, dir, arr, dep: arr + busy, skipped: true, turned: true, on: 0, off: offHere, putOff: load - offHere });
+          load = known = unknown = 0; knownOff.clear();
+          p += md(-2 * p, L); // same station, other direction
+          t = arr + busy; step = false; crossed = true; turnP = null; skip = 0;
+          continue;
+        }
         let dep, on = 0, off = 0, skipped = false;
         if (!terminal && skip > 0) {
           skip--; skipped = true; dep = arr;
         } else if (terminal) {
           skip = 0;
-          const T = this.scheduledDepartureAt(tr, lp, arr);
+          const slot = adj && adj.slot && arr >= adj.slot.from ? adj.slot : tr; // a short turn swaps timetable slots
+          const T = this.scheduledDepartureAt(slot, lp, arr);
           dep = Math.max(arr + this.cfg.timetable.minLayover, T) + hold;
           load = 0; known = 0; unknown = 0; knownOff.clear();
         } else {
@@ -1229,11 +1275,12 @@
           // left and you can see the platform (not hard mode, or a camera),
           // start from the riders really waiting now; otherwise use history.
           const ty = this.typical(k, dir, arr);
-          const prevDep = before && before.has(p) ? before.get(p) : arr - H;
+          const prevDep = !crossed && before && before.has(p) ? before.get(p) : arr - H;
           const st = this.stations[k];
           let expectOn;
           if (prevDep <= this.t && (!this.hard || st.camera)) expectOn = st.queue[dir].length + (ty.on / H) * (arr - this.t);
           else expectOn = ty.on * Math.max(f.minFactor, Math.min(f.maxFactor, (arr - prevDep) / H));
+          if (adj && adj.crowd && adj.crowd.stop === p) expectOn += adj.crowd.riders; // put off here by a short turn
           // Off: known riders for this station, plus a typical share of
           // riders who got on during the projection.
           const offKnown = knownOff.get(k) || 0;
@@ -1376,7 +1423,7 @@
         });
         st.queue.forEach((q, dir) => q.forEach((r) => {
           place(r, 'waiting at ' + st.name);
-          if (r.o !== st.k || r.dir !== dir || r.tB !== null || r.tA > t) bad.push('rider ' + r.id + ' waiting in the wrong place or state');
+          if ((r.at ?? r.o) !== st.k || r.dir !== dir || r.tB !== null || r.tA > t) bad.push('rider ' + r.id + ' waiting in the wrong place or state');
         }));
       }
       for (let i = 0; i < this.riders.length; i++) {
@@ -1416,8 +1463,8 @@
         history: this.history,
         dwellFormula: String(this.cfg.dwell.riderSeconds),
         problems: this.problems,
-        riderFields: ['id', 'origin', 'dest', 'tArrive', 'tBoard', 'tAlight', 'train', 'carriedPastStation', 'penalty'],
-        riders: this.riders.slice(0, this.nextRider).map((r) => [r.id, r.o, r.d, round2(r.tA), round2(r.tB), round2(r.tX), r.train, r.carriedPast ?? null, r.penalty || 0]),
+        riderFields: ['id', 'origin', 'dest', 'tArrive', 'tBoard', 'tAlight', 'train', 'carriedPastStation', 'penalty', 'putOffAtStation', 'rodeBefore'],
+        riders: this.riders.slice(0, this.nextRider).map((r) => [r.id, r.o, r.d, round2(r.tA), round2(r.tB), round2(r.tX), r.train, r.carriedPast ?? null, r.penalty || 0, r.at ?? null, round2(r.rode || 0)]),
         events: this.log,
       };
     }
@@ -1434,5 +1481,6 @@
 
   MD.Sim = Sim;
   MD.util = { makeRng, md, fmt, shuffle, deepMerge, ramp };
+  if (typeof module !== 'undefined') require('./shortturn.js'); // the browser loads it from index.html
   if (typeof module !== 'undefined') module.exports = { Sim, makeRng, md, fmt, deepMerge, ramp };
 })(typeof window !== 'undefined' ? window : globalThis);

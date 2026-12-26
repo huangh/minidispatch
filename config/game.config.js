@@ -125,7 +125,10 @@
     //             spread 'same'    every selected train gets `amount`
     //             spread 'cascade' the lead train in each direction gets
     //                              `amount`, the next 2x, the next 3x...
-    //   release : cancel holds and express orders.
+    //   release : cancel holds, express orders and short turns that haven't begun.
+    //   turn    : short turn. Turn back at a station before the end of the
+    //             line (numbers in shortTurn below, code in src/shortturn.js).
+    //             One train at a time.
     //   express : run through the next N intermediate stations without
     //             stopping (N from skipStops). Riders for those stations
     //             ride on to the next stop and pay express.carriedPastPenalty.
@@ -138,13 +141,21 @@
         hint: 'Hold several trains by growing amounts: the front one 1x, the next 2x, then 3x. Spreads a bunch out evenly.' },
       { id: 'express', label: 'Express', type: 'express', key: 'e',
         hint: 'Run through the next stations without stopping to make up time. Riders for those stations ride on and lose time getting back.' },
+      { id: 'short-turn', label: 'Short turn', type: 'turn', key: 't',
+        hint: 'Turn the train back early to fill a gap going the other way. Everyone on board gets off and waits for the next train, and the stations past the turn miss a train.' },
       { id: 'release', label: 'Release', type: 'release', key: 'r',
-        hint: 'Cancel holds and express orders on the selected trains.' },
+        hint: 'Cancel holds, express orders and short turns on the selected trains.' },
     ],
     holdAmount: { start: 30, step: 15, min: 15, max: 240 },
     skipStops: { start: 1, min: 1, max: 4 },  // stations an express runs through
     express: {
       carriedPastPenalty: 180, // seconds added to a rider's trip when an express carries them past their stop
+    },
+
+    shortTurn: {
+      reverseSeconds: 45, // the driver changes ends and the train crosses over (s), after everyone is off
+      maxWait: 180,       // if the opposite platform stays blocked this long, the train gives up and carries on (s)
+      forecastRows: 3,    // stops that lose a train shown in the estimate (the biggest gaps)
     },
 
     // ------------------------------------------------------------------

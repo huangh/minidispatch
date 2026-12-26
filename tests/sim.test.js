@@ -468,3 +468,127 @@ test('estimate: departure times are close to what really happens (median within 
   errs.sort((a, b) => a - b);
   assert.ok(errs[errs.length >> 1] < 30, `median error ${errs[errs.length >> 1]}`);
 });
+
+// ---------------------------------------------------------------------
+// Short turn
+// ---------------------------------------------------------------------
+
+const TURN = CONFIG.commands.find((c) => c.type === 'turn');
+
+/** Level 2 at t = 700, with a loaded train that can turn back two stops on. */
+function readyToTurn() {
+  const sim = new Sim(CONFIG, LEVELS[1], {});
+  sim.advance(700);
+  const tr = sim.active().find((x) => x.mode === 'run' && x.riders.length > 15 && sim.t >= x.stuckUntil && sim.turnOptions(x).length >= 2);
+  return { sim, tr, stop: sim.turnOptions(tr)[1] };
+}
+
+test('short turn: the train goes back the other way and never visits the stations past it', () => {
+  const { sim, tr, stop } = readyToTurn();
+  const k = sim.stationOf(stop), dir = sim.dirOf(stop);
+  assert.equal(sim.applyCommand(TURN, [tr.id], stop).length, 1);
+  while (!sim.log.some((e) => e.type === 'turn')) { sim.step(DT); assert.deepEqual(sim.validate(), []); }
+  assert.equal(sim.stationOf(tr.stopP), k);
+  assert.equal(sim.dirOf(tr.s), 1 - dir, 'now heading the other way');
+  assert.equal(tr.riders.length, 0, 'empty when it arrives across the platform');
+  const from = sim.t;
+  while (!sim.log.some((e) => e.type === 'depart' && e.train === tr.id && e.t > from)) sim.step(DT);
+  const dep = sim.log.filter((e) => e.type === 'depart' && e.train === tr.id).pop();
+  assert.equal(dep.station, k); assert.equal(dep.dir, 1 - dir);
+});
+
+test('short turn: riders put off go back to waiting, keep exact times, and are picked up later', () => {
+  const { sim, tr, stop } = readyToTurn();
+  const k = sim.stationOf(stop);
+  sim.applyCommand(TURN, [tr.id], stop);
+  while (tr.turning !== 'empty') sim.step(DT);
+  const staying = tr.riders.filter((r) => r.d !== k), leaving = tr.riders.filter((r) => r.d === k);
+  assert.ok(staying.length > 0);
+  while (tr.turning === 'empty') sim.step(DT);
+  for (const r of leaving) assert.notEqual(r.tX, null);
+  for (const r of staying) { assert.equal(r.tB, null); assert.ok(sim.stations[k].queue[r.dir].includes(r)); assert.ok(r.rode > 0); }
+  runToEnd(sim);
+  const ev = sim.log.find((e) => e.type === 'turn');
+  assert.equal(ev.putOff, staying.length);
+  assert.equal(sim.metrics().putOff, staying.filter((r) => r.tA >= 0).length);
+  assert.ok(staying.some((r) => r.tX !== null), 'someone was picked up again');
+  // wait + ride = the whole time since each rider turned up, nothing lost or counted twice
+  let whole = 0;
+  for (const r of sim.riders.slice(0, sim.nextRider)) if (r.tA >= 0) whole += (r.tX ?? sim.t) - r.tA + (r.penalty || 0);
+  const m = sim.metrics();
+  assert.ok(Math.abs(m.waitMin + m.rideMin - whole / 60) < 1e-6);
+  assert.ok(m.putOffWait > 0);
+});
+
+test('short turn: trains share out the same timetable slots, in the order they run', () => {
+  const { sim, tr, stop } = readyToTurn();
+  const phases = () => sim.trains.map((x) => x.ph).sort((a, b) => a - b);
+  const before = phases();
+  sim.applyCommand(TURN, [tr.id], stop);
+  while (!sim.log.some((e) => e.type === 'turn')) sim.step(DT);
+  assert.deepEqual(phases(), before);
+  const ph = sim.order().map((x) => x.ph);
+  const drops = ph.filter((v, i) => v > ph[(i + 1) % ph.length]).length;
+  assert.equal(drops, 1, 'slots rise round the loop, wrapping once');
+});
+
+test('short turn: the old direction does not count as served', () => {
+  const { sim, tr, stop } = readyToTurn();
+  const k = sim.stationOf(stop), dir = sim.dirOf(stop);
+  sim.applyCommand(TURN, [tr.id], stop);
+  while (tr.turning !== 'empty') sim.step(DT);
+  const last = sim.lastDep[k][dir];
+  while (tr.turning) sim.step(DT);
+  assert.equal(sim.lastDep[k][dir], last);
+});
+
+test('short turn: every train, station and moment keeps the state valid', () => {
+  let turned = 0;
+  for (const level of LEVELS) {
+    const start = level.startEmpty ? 1700 : 300;
+    for (let n = 0; n < 8; n++) {
+      const sim = new Sim(CONFIG, level, {});
+      sim.advance(start + n * 50);
+      const rng = makeRng(level.id * 100 + n);
+      let next = sim.t;
+      runToEnd(sim, (s) => {
+        if (s.t < next) return;
+        next = s.t + 90;
+        const tr = s.trains[Math.floor(rng() * s.trains.length)], opts = s.turnOptions(tr);
+        if (!opts.length) return;
+        const stop = opts[Math.floor(rng() * opts.length)];
+        const f = s.forecastTurn(tr, stop);
+        assert.ok(f && f.off >= 0 && f.rows.every((r) => r.after === null || r.after > 0));
+        s.applyCommand(TURN, [tr.id], stop);
+        if (rng() < 0.3) s.holdTrain(tr, 30);
+      });
+      assert.deepEqual(sim.problems, []);
+      assert.deepEqual(sim.validate(), []);
+      turned += sim.log.filter((e) => e.type === 'turn').length;
+    }
+  }
+  assert.ok(turned > 100, 'only ' + turned + ' turns happened');
+});
+
+test('short turn: release cancels it; no turns at the end of the line or while trains are in the yard', () => {
+  const { sim, tr, stop } = readyToTurn();
+  sim.applyCommand(TURN, [tr.id], stop);
+  assert.equal(tr.turnAt, stop);
+  sim.releaseTrain(tr);
+  assert.equal(tr.turnAt, null);
+  assert.ok(!sim.turnTrain(tr, sim.line.SEG), 'the end of the line is not a short turn');
+  const early = new Sim(CONFIG, LEVELS[0], {});
+  early.advance(600);
+  for (const x of early.active()) assert.deepEqual(early.turnOptions(x), []);
+});
+
+test('short turn: gives up and boards again if the opposite platform stays blocked', () => {
+  const { sim, tr, stop } = readyToTurn();
+  sim.crossingClear = () => false;
+  sim.applyCommand(TURN, [tr.id], stop);
+  while (!sim.log.some((e) => e.type === 'turn-abandoned')) sim.step(DT);
+  const dir = sim.dirOf(stop);
+  while (tr.mode === 'dwell') sim.step(DT);
+  assert.equal(sim.dirOf(tr.s), dir, 'carries on the same way');
+  assert.deepEqual(sim.validate(), []);
+});
