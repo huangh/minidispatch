@@ -49,6 +49,7 @@
  */
 (function (root) {
   const MD = (root.MD = root.MD || {});
+  if (typeof module !== 'undefined') require('./shift.js'); // Node; the page loads it with a <script>
 
   // ===================================================================
   // Small helpers
@@ -180,7 +181,8 @@
       const ev = Object.assign({}, e);
       if (ev.type === 'surge' && ev.station === 'busy') {
         const list = [...busy];
-        ev.station = list[Math.floor(rng() * list.length)];
+        // by shift number, so the crowd isn't always at the same busy station
+        ev.station = list[Math.floor(makeRng(level.shift * 3571 + e.at)() * list.length)];
       }
       return ev;
     }).sort((a, b) => a.at - b.at);
@@ -294,15 +296,18 @@
     /**
      * @param cfg    MD.CONFIG
      * @param level  one entry of MD.LEVELS
-     * @param opts   { hard: bool, yard: station index }  hard mode only
-     *               changes what the player can see, never the physics, so
-     *               the baseline is shared. `yard` is the depot station
-     *               picked for this game (see Sim.pickYard); without it the
-     *               level/config value, else a pick from the level seed.
+     * @param opts   { hard: bool, shift: number, yard: station index }
+     *               hard mode only changes what the player can see, never
+     *               the physics, so the baseline is shared. `shift` is the
+     *               shift number that decides the trouble (src/shift.js) and
+     *               the yard; without it, the level seed. `yard` forces the
+     *               depot station (see Sim.pickYard).
      */
     constructor(cfg, level, opts = {}) {
       cfg = deepMerge(cfg, level.config); // per-level overrides
       this.cfg = cfg;
+      this.shift = level.shift ?? opts.shift ?? level.seed;
+      level = MD.drawShift(cfg, level, this.shift, makeRng); // exact events for this shift
       this.level = level;
       this.hard = !!opts.hard;
       this.line = buildLine(cfg, level);
@@ -318,10 +323,11 @@
       // Headway goal: the longest gap between two trains leaving any
       // platform decides the stars. tiers[i] = the longest gap allowed for
       // i+1 stars (seconds, from cfg.score.headwayTiers x scheduled headway,
-      // rounded up). The 3-star limit is "the goal".
+      // rounded up). The 3-star limit is "the goal". A breakdown raises
+      // the limits while it lasts: see `tiers`.
       const step = cfg.score.headwayGoalRound;
-      this.tiers = cfg.score.headwayTiers.map((f) => Math.ceil((this.line.H * f) / step) * step);
-      this.goal = this.tiers[this.tiers.length - 1];
+      this.baseTiers = cfg.score.headwayTiers.map((f) => Math.ceil((this.line.H * f) / step) * step);
+      this.incidents = [];    // every breakdown so far, for the news strip and the end screen
       this.lastDep = this.line.stations.map(() => [null, null]); // last serving departure per platform side
       this.lastDepTr = this.line.stations.map(() => [null, null]); // ...and the train that made it
       this.headways = [];     // scored headways: { t, station, dir, train, hw }
@@ -329,7 +335,7 @@
       this.history = buildHistory(cfg, this.line, level);
       this.nextCheck = 0;     // next game time to run validate()
       // Depot/yard station for empty-start levels.
-      this.yard = Sim.pickYard(cfg, level, makeRng(level.seed * 17 + 9), opts.yard);
+      this.yard = Sim.pickYard(cfg, level, makeRng(this.shift * 17 + 9), opts.yard);
 
       // Station runtime state: who is waiting, recent dwells, staff reports.
       this.stations = this.line.stations.map((s) => ({
@@ -444,8 +450,8 @@
      * Pick the yard station for a game: `forced` (from the caller), else
      * the level's `yard`, else config depot.yard, else random: one of the
      * two ends with chance depot.endChance, otherwise any middle stop.
-     * rand() returns [0, 1); the game passes Math.random so every game
-     * differs, the sim falls back to the level seed so runs repeat.
+     * rand() returns [0, 1); the sim seeds it with the shift number, so
+     * every new shift differs and a replay is the same.
      */
     static pickYard(cfg, level, rand, forced) {
       cfg = deepMerge(cfg, level.config);
@@ -584,8 +590,11 @@
     /** Advance the sim by `seconds`, in fixed ticks. */
     advance(seconds) {
       const dt = this.cfg.ui.simStep;
-      const end = this.t + seconds;
-      while (this.t < end - 1e-9) this.step(Math.min(dt, end - this.t));
+      // Only ever move in whole ticks and carry the remainder over, so the
+      // result doesn't depend on the screen's frame rate. That makes a
+      // replayed shift, and the do-nothing comparison, exactly repeatable.
+      this.owed = (this.owed || 0) + seconds;
+      while (this.owed > dt - 1e-6 && !this.done) { this.step(dt); this.owed -= dt; }
     }
 
     /** One tick: riders appear, events fire, then every train moves. */
@@ -669,10 +678,17 @@
       const inc = tr.incident;
       if (inc && !inc.revealed && t >= inc.revealAt) {
         inc.revealed = true;
-        this.emit('incident-reveal', { train: tr.id, cause: inc.cause, estimate: inc.estimate },
-          'Train ' + tr.id + ': ' + inc.cause.toLowerCase() + '. Driver estimates about ' + Math.max(1, Math.round(inc.estimate / 60)) + ' min.', 'warn');
+        this.emit('incident-reveal', { train: tr.id, cause: inc.cause },
+          'Train ' + tr.id + ': ' + inc.cause.toLowerCase() + '.' + (inc.usual ? ' Usually ' + fmt(inc.usual[0]) + ' to ' + fmt(inc.usual[1]) + ' in all.' : ''), 'news');
+      }
+      // Later the driver says how much longer (only if still stuck by then).
+      if (inc && stuck && !inc.estimated && t >= inc.estimateAt) {
+        inc.estimated = true;
+        this.emit('incident-estimate', { train: tr.id, estimate: inc.estimate },
+          'Train ' + tr.id + ': driver expects to move in about ' + fmt(Math.round((inc.start + inc.estimate - t) / 15) * 15) + '.', 'warn');
       }
       if (inc && !stuck) {
+        inc.end = tr.stuckUntil;
         tr.incident = null;
         this.emit('incident-clear', { train: tr.id }, 'Train ' + tr.id + ' is moving again.', 'ok');
       }
@@ -906,7 +922,7 @@
         // breakdown should always matter.
         const { SEG, L } = this.line;
         const toEnd = (o) => (o.s <= SEG ? SEG - o.s : L - o.s); // stops left before turning around
-        const ok = (o) => o.mode !== 'depot' && o.mode !== 'layover' && toEnd(o) >= (e.minStopsToEnd ?? 2.5);
+        const ok = (o) => o.mode !== 'depot' && o.mode !== 'layover' && this.t >= o.stuckUntil && toEnd(o) >= (e.minStopsToEnd ?? 2.5);
         let tr;
         if (e.train === 'lagging') {
           // the train with the biggest gap ahead of it, so the stall
@@ -919,15 +935,22 @@
           if (!tr) return;
           for (let i = 1; i < this.trains.length && !ok(tr); i++) tr = this.trains[(e.train - 1 + i) % this.trains.length];
         }
-        const err = (this.rng() * 2 - 1) * (e.estimateError || 0);
         tr.stuckUntil = this.t + e.duration;
         tr.incident = {
+          train: tr.id,
+          where: this.describeWhere(tr),
           cause: e.cause || 'Unknown problem',
+          usual: e.usual || null,             // [from, to] this cause usually takes (s), if listed in config
+          candidates: e.candidates || [],     // cause ids it could be, for the odds shown before the news
           start: this.t,
+          end: null,                          // set when the train moves again
           revealAt: this.t + (e.revealAfter || 0),
-          estimate: Math.max(30, Math.round(e.duration * (1 + err))),
+          estimateAt: this.t + (e.estimateAfter ?? e.revealAfter ?? 0),
+          estimate: e.estimate ?? e.duration, // driver's guess at the whole stop, told at estimateAt
           revealed: false,
+          estimated: false,
         };
+        this.incidents.push(tr.incident);
         this.emit('incident', { train: tr.id, where: this.describeWhere(tr), duration: e.duration },
           'Train ' + tr.id + ' has stopped ' + this.describeWhere(tr) + '. Cause unknown.', 'bad');
       } else if (e.type === 'surge') {
@@ -936,6 +959,39 @@
         this.emit('surge', { station: e.station, extraRate: e.extraRate, duration: e.duration });
       }
     }
+
+    /** Config entries for the causes a breakdown could have. */
+    causesOf(inc) { return (this.cfg.causes || []).filter((c) => inc.candidates.includes(c.id)); }
+
+    /**
+     * How long a stop is expected to last in all, using only what the
+     * player has been told: the driver's estimate, else the middle of the
+     * cause's usual range, else the average over the possible causes.
+     */
+    expectedStop(inc) {
+      const mid = (r) => (r[0] + r[1]) / 2;
+      if (inc.estimated) return inc.estimate;
+      if (inc.revealed && inc.usual) return mid(inc.usual);
+      const list = this.causesOf(inc);
+      if (!list.length) return this.t - inc.start + this.cfg.forecast.unknownStop;
+      return list.reduce((a, c) => a + c.weight * mid(c.usual), 0) / list.reduce((a, c) => a + c.weight, 0);
+    }
+
+    /**
+     * Longest gap allowed for 1, 2 and 3 stars (seconds). Breakdowns differ
+     * in length from shift to shift, so a fixed limit would be easy one day
+     * and hopeless the next. The limits therefore rise while a train is
+     * stopped, to score.stopSlack x the timetable headway + the longest stop SO
+     * FAR (the train behind a stopped train can't avoid that much). They
+     * never give away how long the current stop will last.
+     */
+    get tiers() {
+      const longest = Math.max(0, ...this.incidents.map((i) => (i.end ?? this.t) - i.start));
+      if (!longest) return this.baseTiers;
+      return this.baseTiers.map((b, i) => Math.max(b, Math.round(this.line.H * this.cfg.score.stopSlack[i] + longest)));
+    }
+    /** The 3-star limit. */
+    get goal() { return this.tiers[this.baseTiers.length - 1]; }
 
     /** "at Canal" or "between Canal and Dock St", for radio messages. */
     describeWhere(tr) {
@@ -1089,8 +1145,7 @@
      * platform that has already waited longer than the goal right now
      * counts too, so a long gap shows up before the next train finally
      * arrives. Stars come from the WORST headway so far: under tiers[2]
-     * three stars, under tiers[1] two, under tiers[0] one. So stars can
-     * only go down during a shift.
+     * three stars, under tiers[1] two, under tiers[0] one.
      */
     /**
      * Timetable slots between train a and the next train b at platform
@@ -1130,7 +1185,7 @@
     }
 
     goalStats() {
-      const goal = this.goal;
+      const tiers = this.tiers, goal = tiers[tiers.length - 1];
       let total = this.headways.length, kept = this.headways.filter((h) => h.hw <= goal + 1e-6).length;
       let worst = Math.max(0, ...this.headways.map((h) => h.hw));
       this.lastDep.forEach((sides, k) => sides.forEach((t0, dir) => {
@@ -1145,8 +1200,8 @@
         worst = Math.max(worst, this.t - t0 - this.unservedOpen(k, dir, this.lastDepTr[k][dir]) * this.line.H);
       }));
       const share = total ? kept / total : 1;
-      const stars = this.tiers.filter((lim) => worst <= lim + 1e-6).length;
-      return { goal, tiers: this.tiers, headwayCount: total, headwayKept: kept, keptShare: share, worstHeadway: worst, stars };
+      const stars = tiers.filter((lim) => worst <= lim + 1e-6).length;
+      return { goal, tiers, headwayCount: total, headwayKept: kept, keptShare: share, worstHeadway: worst, stars };
     }
 
     // ---------------------------------------------------------------
@@ -1185,7 +1240,7 @@
       const stuckLeft = () => {
         if (this.t >= tr.stuckUntil) return 0;
         const inc = tr.incident;
-        return inc && inc.revealed ? Math.max(0, inc.start + inc.estimate - this.t) : f.unknownStop;
+        return inc ? Math.max(f.minStopLeft, inc.start + this.expectedStop(inc) - this.t) : f.unknownStop;
       };
       if (tr.mode === 'run') {
         p = Math.floor(tr.s + 1e-9);
@@ -1406,7 +1461,8 @@
       return {
         game: 'minidispatch',
         version: 1,
-        level: this.level,
+        level: this.level, // with this shift's exact events
+        shift: this.shift,
         hard: this.hard,
         config: this.cfg,
         line: { names: this.line.names, runs: this.line.runs, busy: [...this.line.busy], cameras: [...this.line.cameras], cycle: this.line.C, headway: this.line.H },
@@ -1424,7 +1480,7 @@
 
     /** Play a level to the end with no commands. Used for the baseline. */
     static runDoNothing(cfg, level, opts = {}) {
-      const s = new Sim(cfg, level, { yard: opts.yard });
+      const s = new Sim(cfg, level, { yard: opts.yard, shift: opts.shift });
       s.advance(cfg.shift.length - s.t);
       return s.metrics();
     }

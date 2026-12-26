@@ -11,6 +11,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const CONFIG = require('../config/game.config.js');
 const LEVELS = require('../config/levels.config.js');
+const { drawShift } = require('../src/shift.js');
 const { Sim, deepMerge, ramp, makeRng } = require('../src/sim.js');
 
 const DT = CONFIG.ui.simStep;
@@ -247,9 +248,119 @@ test('express does not hide gaps: the scored longest gap matches the departure l
   }
 });
 
-test('level 1: doing nothing earns exactly 1 star wherever the yard is', () => {
-  const level = LEVELS.find((l) => l.startEmpty);
-  for (let y = 0; y < cfgFor(level).line.stations; y++) assert.equal(Sim.runDoNothing(CONFIG, level, { yard: y }).stars, 1, `yard ${y}`);
+// ---------------------------------------------------------------------
+// Fresh trouble each shift (src/shift.js) and causes as clues
+// ---------------------------------------------------------------------
+
+const draw = (level, shift) => drawShift(cfgFor(level), level, shift, makeRng);
+
+test('shift number: the same number gives the same shift, other numbers differ, everything stays in range', () => {
+  for (const level of LEVELS) {
+    const seen = { at: new Set(), train: new Set(), cause: new Set() };
+    for (let s = 1; s <= 300; s++) {
+      const a = draw(level, s);
+      assert.deepEqual(a, draw(level, s));
+      assert.equal(draw(a, 999), a, 'drawing twice changes nothing');
+      a.events.forEach((e, i) => {
+        const src = level.events[i];
+        assert.ok(e.at >= src.at[0] && e.at <= src.at[1]);
+        if (e.type !== 'breakdown') return;
+        const c = CONFIG.causes.find((x) => x.id === e.causeId);
+        assert.ok(e.train >= 1 && e.train <= CONFIG.trains.count);
+        const within = (r) => e.duration >= r[0] && e.duration <= r[1];
+        assert.ok(within(c.usual) || within(c.surprise.range), `${c.id} lasted ${e.duration}`);
+        assert.ok(e.revealAfter < e.duration, 'the cause is known before the train moves');
+        assert.ok(e.estimate > e.estimateAfter, 'the estimate is never already over');
+        assert.ok(e.at + e.duration < CONFIG.shift.length - 120, 'over before the shift ends');
+        seen.at.add(e.at); seen.train.add(e.train); seen.cause.add(e.causeId);
+      });
+    }
+    assert.ok(seen.at.size > 100, `level ${level.id}: times vary`);
+    assert.equal(seen.train.size, CONFIG.trains.count);
+    assert.ok(seen.cause.size >= 2);
+  }
+});
+
+test('replay: same shift number gives an identical run, and the do-nothing comparison faces the same trouble', () => {
+  for (const level of LEVELS) {
+    const a = runToEnd(new Sim(CONFIG, level, { shift: 4242 })), b = runToEnd(new Sim(CONFIG, level, { shift: 4242, hard: true }));
+    assert.equal(a.yard, b.yard);
+    assert.deepEqual(a.log, b.log);
+    assert.deepEqual(Sim.runDoNothing(CONFIG, level, { shift: 4242 }), a.metrics());
+    assert.notDeepEqual(a.level.events, new Sim(CONFIG, level, { shift: 4243 }).level.events);
+  }
+});
+
+test('replay does not depend on the frame rate', () => {
+  const want = Sim.runDoNothing(CONFIG, LEVELS[1], { shift: 17801 });
+  for (const frame of [0.033, 1 / 6, 0.171, 0.8]) {
+    const sim = new Sim(CONFIG, LEVELS[1], { shift: 17801 });
+    while (!sim.done) sim.advance(Math.min(frame, sim.cfg.shift.length - sim.t));
+    assert.equal(sim.t, sim.cfg.shift.length);
+    assert.deepEqual(sim.metrics(), want, `frames of ${frame} s`);
+  }
+});
+
+test('causes are honest clues: about as often and as long as the config says', () => {
+  const level = LEVELS.find((l) => l.events.some((e) => e.cause === 'any'));
+  const by = {}; let n = 0;
+  for (let s = 1; s <= 4000; s++) for (const e of draw(level, s).events) if (e.type === 'breakdown') { n++; (by[e.causeId] = by[e.causeId] || []).push(e.duration); }
+  const all = CONFIG.causes.reduce((a, c) => a + c.weight, 0);
+  for (const c of CONFIG.causes) {
+    assert.ok(Math.abs(by[c.id].length / n - c.weight / all) < 0.03, `${c.id} share`);
+    const usual = by[c.id].filter((d) => d >= c.usual[0] && d <= c.usual[1]).length / by[c.id].length;
+    assert.ok(Math.abs(usual - (1 - (c.surprise ? c.surprise.chance : 0))) < 0.04, `${c.id} behaves as usual ${usual}`);
+  }
+});
+
+test('news comes in steps (stopped, cause, estimate) and forecasts never use the real length', () => {
+  const level = LEVELS[1];
+  const shift = [...Array(500).keys()].find((s) => s && draw(level, s).events[0].causeId === 'brake' && draw(level, s).events[0].duration > 400);
+  const sim = new Sim(CONFIG, level, { shift }), ev = sim.level.events[0];
+  while (!sim.incidents.length) sim.step(DT);
+  const inc = sim.incidents[0];
+  const guess = sim.expectedStop(inc);
+  inc.estimate += 500; // the real numbers must not leak into what the player sees early on
+  assert.equal(sim.expectedStop(inc), guess);
+  inc.estimate -= 500;
+  while (!inc.revealed) sim.step(DT);
+  assert.ok(Math.abs(sim.t - inc.start - ev.revealAfter) <= 2 * DT);
+  assert.equal(sim.expectedStop(inc), (inc.usual[0] + inc.usual[1]) / 2);
+  assert.ok(!inc.estimated);
+  while (!inc.estimated) sim.step(DT);
+  assert.equal(sim.expectedStop(inc), ev.estimate);
+  while (inc.end === null) sim.step(DT);
+  assert.ok(Math.abs(inc.end - inc.start - ev.duration) < 1e-6);
+  assert.deepEqual(sim.radio.filter((m) => /^Train /.test(m.msg)).map((m) => m.kind), ['bad', 'news', 'warn', 'ok']);
+});
+
+test('star limits rise with the breakdown as it happens, not before', () => {
+  const sim = new Sim(CONFIG, LEVELS[1], { shift: 7 });
+  const start = sim.tiers.slice();
+  while (!sim.incidents.length) { assert.deepEqual(sim.tiers, start); sim.step(DT); }
+  let prev = sim.tiers;
+  runToEnd(sim, (s) => { const t = s.tiers; t.forEach((v, i) => assert.ok(v >= prev[i])); assert.ok(t[0] > t[1] && t[1] > t[2]); prev = t; });
+  const stop = sim.incidents[0].end - sim.incidents[0].start;
+  assert.deepEqual(sim.tiers, start.map((b, i) => Math.max(b, Math.round(sim.line.H * sim.cfg.score.stopSlack[i] + stop))));
+});
+
+test('doing nothing rarely earns three stars on levels 2 to 4, and usually earns at least one', () => {
+  for (const level of LEVELS.slice(1)) {
+    const stars = [...Array(12).keys()].map((i) => Sim.runDoNothing(CONFIG, level, { shift: 1000 + i * 77 }).stars);
+    assert.ok(stars.filter((s) => s === 3).length <= 6, `level ${level.id}: ${stars}`);
+    assert.ok(stars.filter((s) => s === 0).length <= 3, `level ${level.id}: ${stars}`);
+  }
+});
+
+test('events scripted by hand still run exactly as written', () => {
+  const ev = { type: 'breakdown', at: 480, train: 2, duration: 300, revealAfter: 75, estimate: 280, cause: 'Cow on the line' };
+  const sim = new Sim(CONFIG, { ...LEVELS[1], events: [ev] }, { shift: 9 });
+  assert.deepEqual(sim.level.events, [ev]);
+  while (!sim.incidents.length) sim.step(DT);
+  assert.ok(Math.abs(sim.t - 480) <= DT);
+  runToEnd(sim);
+  assert.equal(sim.incidents[0].end - sim.incidents[0].start, 300);
+  assert.ok(sim.radio.some((m) => /cow on the line/.test(m.msg)));
 });
 
 test('yard: fixed by level or config, otherwise random (mostly the ends)', () => {
@@ -419,8 +530,10 @@ test('headway goal: stars follow the longest gap, and the recorded headways are 
   assert.ok(m.worstHeadway >= Math.max(...sim.headways.map((h) => h.hw)) - 1e-6);
 });
 
-test('doing nothing on level 1 earns at most one star (the goal needs some dispatching)', () => {
-  assert.ok(Sim.runDoNothing(CONFIG, LEVELS[0]).stars <= 1);
+test('level 1 is gentle: a short stop can be left alone, a long one costs stars', () => {
+  const all = [...Array(24).keys()].map((i) => Sim.runDoNothing(CONFIG, LEVELS[0], { shift: 1000 + i * 77 }).stars);
+  assert.ok(all.every((s) => s >= 1), `always at least one star: ${all}`);
+  assert.ok(all.filter((s) => s < 3).length >= 8, `doing nothing should often cost a star: ${all}`);
 });
 
 test('history: typical boardings match what actually happens on an ordinary run (within 35%)', () => {

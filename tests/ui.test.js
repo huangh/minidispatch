@@ -24,6 +24,14 @@ const FILE = 'file://' + path.resolve(__dirname, '..', 'index.html');
 const OUT = path.join(__dirname, 'screens');
 fs.mkdirSync(OUT, { recursive: true });
 
+// The page picks a random shift each game. Here Math.random is seeded, so a
+// failure can be repeated: npm run test:ui, or SEED=7 node tests/ui.test.js
+const SEED = Number(process.env.SEED || 1);
+const seedRandom = (page) => page.addInitScript((seed) => {
+  let a = seed * 7919;
+  Math.random = () => { a = (a * 48271) % 2147483647; return a / 2147483647; };
+}, SEED);
+
 const failures = [];
 let checks = 0;
 function check(cond, msg) { checks++; if (!cond) failures.push(msg); }
@@ -119,10 +127,79 @@ async function tapTrain(page, id, touch) {
   await page.waitForTimeout(150);
 }
 
+/**
+ * Breakdown strip, auto-pause, replay and new shift, through the real page.
+ */
+async function breakdown(name, ctxOpts) {
+  const browser = await chromium.launch();
+  const ctx = await browser.newContext(ctxOpts);
+  const page = await ctx.newPage();
+  await seedRandom(page);
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto(FILE);
+  // the start screen can be taller than a phone: its top must be reachable
+  const top = await page.evaluate(() => { const o = document.getElementById('start'); o.scrollTop = 0; return o.querySelector('.panel').getBoundingClientRect().top; });
+  check(top >= 0, `[${name}] top of the start screen is cut off (${top})`);
+  await page.click('button[data-lv="2"]');
+  await page.click('#go');
+  const shift = await page.evaluate(() => MD.game.ui.sim.shift);
+  check(await page.evaluate(() => document.getElementById('news').hidden), `[${name}] breakdown strip shown before anything broke down`);
+  // play up to just before each piece of news, then let the page itself run
+  const playTo = async (what) => {
+    await page.evaluate((what) => {
+      const { ui } = MD.game, s = ui.sim, e = s.level.events.find((x) => x.type === 'breakdown'), i = s.incidents[0];
+      const at = what === 'stop' ? e.at : i.start + (what === 'cause' ? e.revealAfter : e.duration);
+      s.advance(at - s.t - 3);
+      if (ui.paused) document.getElementById('pause').click();
+    }, what);
+    if (what !== 'moving') await page.waitForFunction(() => MD.game.ui.paused, null, { timeout: 8000 }).catch(() => check(false, `[${name}] game did not pause at: ${what}`));
+    else { await page.waitForFunction(() => MD.game.ui.sim.incidents[0].end !== null, null, { timeout: 8000 }); await page.click('#pause'); }
+    await page.waitForTimeout(300);
+    await page.evaluate(() => scrollTo(0, 0));
+    await page.screenshot({ path: `${OUT}/${name}-${what}.png` });
+    return page.evaluate(() => ({ text: document.getElementById('news').textContent, rows: document.querySelectorAll('#news .cause').length, out: document.querySelectorAll('#news .cause.out').length,
+      h: document.getElementById('news').offsetHeight, cause: MD.game.ui.sim.incidents[0].cause, train: MD.game.ui.sim.incidents[0].train, wide: document.documentElement.scrollWidth <= innerWidth + 1 }));
+  };
+  const a = await playTo('stop');
+  const n = await page.evaluate(() => MD.CONFIG.causes.length);
+  check(a.text.includes(`Train ${a.train} stopped`) && a.text.includes('cause unknown') && a.rows === n && a.out === 0, `[${name}] strip at the stop: ${a.text}`);
+  check(a.wide, `[${name}] strip widens the page`);
+  const b = await playTo('cause');
+  check(b.text.includes(b.cause.toLowerCase()) && b.out === n - 1, `[${name}] strip after the cause: ${b.text}`);
+  check(Math.abs(b.h - a.h) <= 2, `[${name}] strip changed height from ${a.h} to ${b.h}, which moves the map`);
+  const c = await playTo('moving');
+  check(c.text.includes('moving again'), `[${name}] strip after the stop: ${c.text}`);
+  check(Math.abs(c.h - a.h) <= 2, `[${name}] strip changed height from ${a.h} to ${c.h} when the train moved`);
+  const finish = async () => {
+    await page.evaluate(() => { const { ui } = MD.game, s = ui.sim; s.advance(s.cfg.shift.length - s.t - 0.5); if (ui.paused) document.getElementById('pause').click(); });
+    await page.waitForFunction(() => MD.game.ui.ended, null, { timeout: 10000 });
+  };
+  const events = () => page.evaluate(() => JSON.stringify([MD.game.ui.sim.shift, MD.game.ui.sim.yard, MD.game.ui.sim.level.events]));
+  const first = await events();
+  await finish();
+  await page.screenshot({ path: `${OUT}/${name}-end.png` });
+  check(await page.evaluate((c) => document.getElementById('happened').textContent.includes(c), a.cause), `[${name}] end screen should say what happened`);
+  check(await page.evaluate(() => JSON.stringify(MD.game.ui.baseline) === JSON.stringify(MD.game.ui.sim.metrics())), `[${name}] no orders given, so the comparison should match exactly`);
+  await page.click('#replay');
+  check((await events()) === first, `[${name}] replay changed the shift`);
+  await finish();
+  check(await page.evaluate(() => document.getElementById('endNote').textContent.includes('Last try')), `[${name}] a replay should compare with the last try`);
+  await page.screenshot({ path: `${OUT}/${name}-end-replay.png` });
+  await page.click('#again');
+  check((await events()) !== first && (await page.evaluate(() => MD.game.ui.sim.shift)) !== shift, `[${name}] new shift repeated the old one`);
+  const again = await events();
+  await page.click('#restart');
+  check((await events()) === again, `[${name}] restart changed the shift`);
+  check(errors.length === 0, `[${name}] script errors: ${errors.join(' | ')}`);
+  await browser.close();
+}
+
 async function run(name, ctxOpts, touch) {
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ ...ctxOpts, deviceScaleFactor: 1 });
   const page = await ctx.newPage();
+  await seedRandom(page);
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
@@ -203,7 +280,12 @@ async function run(name, ctxOpts, touch) {
   check(await page.evaluate(() => MD.game.ui.selected.size === 0), `[${name}] selection should clear after an order`);
 
   // Express: select one train, 2 stops, only it gets it.
-  const ex = await page.evaluate(() => MD.game.ui.sim.active().find((t) => t.mode === 'run' && (t.s % 7) < 4 && !t.pendingHold && !t.holdTotal).id);
+  const ex = await page.evaluate(() => {
+    const s = MD.game.ui.sim, ok = (t) => t.mode === 'run' && (t.s % 7) < 4 && !t.pendingHold && !t.holdTotal && s.t >= t.stuckUntil;
+    while (!s.active().some(ok)) s.advance(1); // wait until some train can take the order
+    return s.active().find(ok).id;
+  });
+  await page.waitForTimeout(100); // drawn where it is now
   await tapTrain(page, ex, touch);
   await page.click('button[data-skip="1"]');
   const before2 = await snap();
@@ -300,6 +382,7 @@ async function rotation() {
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ ...devices['iPhone 13'], deviceScaleFactor: 1 });
   const page = await ctx.newPage();
+  await seedRandom(page);
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   await page.goto(FILE);
@@ -348,10 +431,15 @@ async function rotation() {
 }
 
 (async () => {
-  await rotation();
-  await run('iphone-portrait', devices['iPhone 13'], true);
-  await run('iphone-landscape', devices['iPhone 13 landscape'], true);
-  await run('desktop', { viewport: { width: 1280, height: 900 } }, false);
+  // Each part has its own browser and shares nothing, so run them together.
+  await Promise.all([
+    rotation(),
+    breakdown('news-iphone', devices['iPhone 13']),
+    breakdown('news-desktop', { viewport: { width: 1280, height: 900 } }),
+    run('iphone-portrait', devices['iPhone 13'], true),
+    run('iphone-landscape', devices['iPhone 13 landscape'], true),
+    run('desktop', { viewport: { width: 1280, height: 900 } }, false),
+  ]);
   console.log(`${checks} checks, ${failures.length} failed. Screenshots in tests/screens/`);
   failures.slice(0, 40).forEach((f) => console.log('FAIL ' + f));
   process.exitCode = failures.length ? 1 : 0;

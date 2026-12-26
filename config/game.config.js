@@ -148,6 +148,29 @@
     },
 
     // ------------------------------------------------------------------
+    // Breakdown causes. The cause is a clue to how long the train will be
+    // stuck, so once it is known you can judge whether to act now or wait.
+    //   id        used by levels (event `cause`)
+    //   weight    how often it happens, compared with the others
+    //   usual     [from, to] whole stop in seconds; the player is told this
+    //   surprise  chance that it takes `range` instead (not announced), so
+    //             the clue is good but never certain
+    // ------------------------------------------------------------------
+    causes: [
+      { id: 'door',   label: 'Door fault',     weight: 4, usual: [90, 180],  surprise: { chance: 0.15, range: [300, 390] } },
+      { id: 'sick',   label: 'Sick passenger', weight: 2, usual: [180, 330], surprise: { chance: 0.15, range: [390, 480] } },
+      { id: 'signal', label: 'Signal fault',   weight: 2, usual: [120, 420] }, // could be anything: worth waiting for the driver
+      { id: 'brake',  label: 'Brake check',    weight: 3, usual: [360, 510], surprise: { chance: 0.15, range: [120, 180] } },
+    ],
+    // When news about a breakdown comes in. Same for every cause, so the
+    // timing itself gives nothing away.
+    news: {
+      causeAfter: [40, 75],     // cause known this long after the train stops (s)
+      estimateAfter: [75, 105], // then the driver's estimate this much later, if still stuck (s)
+      estimateError: 0.2,       // the estimate of the time left is off by up to +/- this fraction
+    },
+
+    // ------------------------------------------------------------------
     // Hard mode: crowding is hidden. Click a station to ask staff, who
     // answer after a delay with a rough count. Camera stations stay live.
     // ------------------------------------------------------------------
@@ -174,6 +197,11 @@
       // headwayGoalRound seconds). Levels can override the tiers.
       headwayTiers: [2.2, 1.8, 1.65],
       headwayGoalRound: 15,
+      // Breakdown lengths differ from shift to shift, so once a train has
+      // broken down each limit becomes this many timetable headways PLUS
+      // the length of the longest breakdown so far, if that is higher (same
+      // order as headwayTiers). Check changes with tools/calibrate.js.
+      stopSlack: [2.8, 1.85, 1.45],
       stars: [0.02, 0.05, 0.10], // (old rider-minutes stars, kept for reference in the run log)
     },
 
@@ -193,7 +221,8 @@
     // Estimating the effect of an order (the table under the command bar).
     forecast: {
       stops: 4,          // how many upcoming stops to show
-      unknownStop: 120,  // a broken-down train with no estimate yet is assumed stuck this long (s)
+      unknownStop: 120,  // a stopped train we know nothing about is assumed stuck this much longer (s)
+      minStopLeft: 20,   // a train past its expected stop is assumed to need at least this much longer (s)
       minFactor: 0.3,    // riders waiting scale with the gap since the train in front,
       maxFactor: 3,      // between these multiples of the usual number
     },
@@ -206,6 +235,7 @@
       defaultSpeed: 1,          // index into speeds
       simStep: 0.25,            // fixed simulation tick (game s)
       autoPauseOnIncident: true,
+      autoPauseOnCause: true,   // also pause when the cause comes in: that is when to decide
       checkEvery: 5,            // run the sim's validity checks every this many game seconds (0 = off)
       dotsPerRider: 2,          // one queue dot on the map = this many riders
       maxDots: 24,              // dots drawn per platform before the rest is just a number

@@ -6,6 +6,7 @@
   Scripts load in order:
     config/game.config.js    tuning numbers (edit freely)
     config/levels.config.js  scenarios and their scripted events
+    src/shift.js             picks what goes wrong in each shift
     src/sim.js               the simulation (no drawing)
     src/render.js            draws the map on the canvas
     src/main.js              wires up input, panels, loop and scoring
@@ -15,7 +16,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>minidispatch</title>
-<meta name="claude:search" content="A small browser game where you dispatch trains on one subway line. Trains run back and forth between stations, riders pile up as dots, and when a train breaks down you tap or box-select trains and hold them at stations to even out the gaps. Flat transit-map look with a red line, headway brackets and a radio log. Scored with stars against doing nothing.">
+<meta name="claude:search" content="A small browser game where you dispatch trains on one subway line. Trains run back and forth between stations, riders pile up as dots, and when a train breaks down, at a different time and for a different reason each shift, you tap or box-select trains and hold them at stations to even out the gaps. Flat transit-map look with a red line, headway brackets and a radio log. Scored with stars against doing nothing.">
 <style>
   /* Colours are CSS variables so the canvas renderer can read them too.
      Keep them as #rrggbb: render.js adds transparency to some of them. */
@@ -108,9 +109,9 @@
 
   /* Start and end screens */
   .overlay { position: fixed; inset: 0; background: color-mix(in srgb, var(--bg) 88%, transparent); display: none;
-             align-items: center; justify-content: center; padding: 16px; z-index: 10; overflow: auto; }
+             align-items: flex-start; justify-content: center; padding: 16px; z-index: 10; overflow: auto; }
   .overlay.show { display: flex; }
-  .panel { background: var(--card); border-radius: 18px; padding: 22px; max-width: 620px; width: 100%;
+  .panel { margin: auto; background: var(--card); border-radius: 18px; padding: 22px; max-width: 620px; width: 100%;
            box-shadow: 0 10px 40px rgba(0,0,0,.15), 0 0 0 1px var(--rule) inset; }
   .panel h2 { margin: 0 0 6px; font-size: 26px; }
   .panel ul { padding-left: 20px; margin: 8px 0 14px; }
@@ -120,7 +121,7 @@
   .levels small { display: block; color: var(--mute); font-size: 13px; }
   .stars { font-size: 40px; letter-spacing: 6px; color: var(--late); margin: 6px 0; }
   .stars .off { color: var(--rule); }
-  .cmp { display: grid; grid-template-columns: auto 1fr 1fr; gap: 4px 16px; font-variant-numeric: tabular-nums; margin: 10px 0 16px; }
+  .cmp { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px 16px; font-variant-numeric: tabular-nums; margin: 10px 0 16px; }
   .cmp .h { color: var(--mute); font-size: 13px; }
   .keylist { list-style: none; padding: 0; margin: 8px 0 14px; display: grid; gap: 10px; }
   .keylist li { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 12px; align-items: center; font-size: 14px; }
@@ -128,6 +129,17 @@
   #tip { position: fixed; z-index: 20; max-width: 320px; background: var(--ink); color: var(--bg); font-size: 13px; line-height: 1.4;
          padding: 8px 10px; border-radius: 8px; pointer-events: none; }
   ul.why { margin: 6px 0 10px; padding-left: 18px; color: var(--mute); font-size: 13px; }
+  /* Breakdown strip: one row per possible cause, usual length as a band */
+  #news { margin: 10px 0 4px; padding: 10px 12px; font-size: 14px; box-shadow: 0 0 0 2px var(--bad) inset; }
+  #news[hidden] { display: none; } #news.over { box-shadow: 0 0 0 1px var(--rule) inset; }
+  #news p { margin: 0 0 6px; min-height: 2.8em; line-height: 1.4; }
+  .cause { display: grid; grid-template-columns: 104px 34px minmax(0, 1fr) 76px; gap: 6px; align-items: center; font-size: 13px; line-height: 20px; font-variant-numeric: tabular-nums; }
+  .cause.out { opacity: .3; } .cause .t { text-align: right; }
+  .track { position: relative; height: 10px; border-radius: 5px; background: var(--map); }
+  .track i { position: absolute; top: 0; bottom: 0; border-radius: 5px; background: var(--late); }
+  .track u { position: absolute; top: -4px; bottom: -4px; width: 2px; background: var(--ink); }
+  @media (max-width: 700px) and (orientation: portrait) { #news:not(.over) { position: sticky; top: 6px; z-index: 5; } }
+  #happened { margin: 6px 0; font-size: 14px; }
   #goal { margin: 8px 0 0; font-size: 14px; color: var(--mute); } #goal b { color: var(--ink); }
   .kstars { font-size: 15px; color: var(--late); letter-spacing: 1px; } .kstars .off { color: var(--rule); }
   #est { margin: 0 0 12px; } #est h2 { font-size: 16px; margin: 0 0 6px; }
@@ -165,6 +177,8 @@
   </header>
 
   <p id="goal"></p>
+  <!-- What is known about the current breakdown (main.js, updateNews) -->
+  <div id="news" class="card" hidden></div>
   <div id="mapWrap"><canvas id="map" aria-label="Line map with trains, stations and waiting riders"></canvas></div>
   <div id="depot" hidden></div>
 
@@ -179,7 +193,7 @@
     <span id="speeds"></span>
     <span class="sp"></span>
     <button id="keyBtn" title="What the marks on the map mean">Key</button>
-    <button id="restart">Restart</button>
+    <button id="restart" title="Start this same shift again: same train, same time, same cause">Restart shift</button>
     <button id="menu">Levels</button>
   </div>
 
@@ -208,7 +222,8 @@
     <h2>minidispatch</h2>
     <p class="muted" style="margin:0">You run one subway line for a 45 minute shift. Start with level 1.</p>
     <ul>
-      <li>Something will go wrong. Trains then bunch up and riders wait.</li>
+      <li>A train will break down. When, which and why change every shift.</li>
+      <li>The cause hints at how long: a door fault is usually short, a brake check long. Act at once, or wait for the radio?</li>
       <li>Select trains and <b>hold</b> them at stations to spread them out again.</li>
       <li>Goal: keep every gap between trains short. Your longest gap of the shift sets the stars (1 to 3).</li>
     </ul>
@@ -227,8 +242,11 @@
     <div class="stars" id="stars"></div>
     <div class="cmp" id="cmp"></div>
     <p class="muted" id="endNote"></p>
+    <ul id="happened"></ul>
+    <p class="muted" id="shiftNo" style="font-size:13px"></p>
     <p style="display:flex;gap:8px;flex-wrap:wrap">
-      <button class="go" id="again">Play again</button>
+      <button class="go" id="again">New shift</button>
+      <button id="replay">Replay this shift</button>
       <button id="toMenu">Levels</button>
       <button id="download2">Download run log</button>
     </p>
@@ -239,7 +257,7 @@
 <div class="overlay" id="key">
   <div class="panel">
     <h2>Key</h2>
-    <ul class="keylist"><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><rect x="2" y="6" width="40" height="20" rx="2" fill="#E5423B"/><path d="M42 6l8 10-8 10z" fill="#E5423B"/><circle cx="11" cy="15" r="7" fill="#fff"/><text x="11" y="19" font-size="10" font-weight="700" text-anchor="middle" fill="#E5423B">3</text><text x="30" y="19" font-size="11" font-weight="700" text-anchor="middle" fill="#fff">42</text><rect x="4" y="22" width="20" height="3" fill="#fff"/></svg><span>A train heading right (east). White disc: train number. Big number: riders on board. White bar: how full (a train holds 80). Trains heading left (west) run below the line.</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><rect x="2" y="6" width="40" height="20" rx="2" fill="#E5423B" stroke="#D9822B" stroke-width="3"/><rect x="58" y="6" width="40" height="20" rx="3" fill="none" stroke="#E5423B" stroke-dasharray="4 3" stroke-width="1.5" opacity=".7"/></svg><span>Amber outline: more than a minute off the timetable. The dashed box is where that train should be right now.</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><rect x="2" y="4" width="48" height="24" rx="8" fill="none" stroke="#2F6FDB" stroke-width="2.5" stroke-dasharray="5 3"/><rect x="8" y="8" width="36" height="16" rx="2" fill="#E5423B"/></svg><span>Blue dashed outline: selected. Orders go to the selected trains only.</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><rect x="2" y="8" width="56" height="16" rx="8" fill="#fff" stroke="#2F6FDB" stroke-width="1.5"/><text x="30" y="20" font-size="10" font-weight="700" text-anchor="middle" fill="#2F6FDB">hold +0:30</text><rect x="62" y="8" width="56" height="16" rx="8" fill="#2F6FDB"/><text x="90" y="20" font-size="10" font-weight="700" text-anchor="middle" fill="#fff">held 0:22</text></svg><span>Hold: "hold +0:30" will wait at its next station; "held" is waiting now (a blue ring drains as the hold runs out).</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><rect x="2" y="8" width="90" height="16" rx="8" fill="#7B4FD6"/><text x="47" y="20" font-size="10" font-weight="700" text-anchor="middle" fill="#fff">express: skip 2</text></svg><span>Express: runs through the next stations without stopping. Riders for those stations ride on and lose time.</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><rect x="2" y="8" width="44" height="16" rx="8" fill="#fff" stroke="#C0392B" stroke-width="1.5"/><text x="24" y="20" font-size="10" font-weight="700" text-anchor="middle" fill="#C0392B">signal</text></svg><span>Signal: stopped on the track because the train ahead is too close. It moves when that train does.</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><rect x="2" y="8" width="36" height="16" rx="8" fill="#fff" stroke="#8a877f" stroke-width="1.5"/><text x="20" y="20" font-size="10" font-weight="700" text-anchor="middle" fill="#8a877f">0:14</text><rect x="44" y="8" width="56" height="16" rx="8" fill="#fff" stroke="#8a877f" stroke-width="1.5"/><text x="72" y="20" font-size="10" font-weight="700" text-anchor="middle" fill="#8a877f">dep 1:05</text></svg><span>Grey tags: how long the doors have been open; at the end of the line, time until it leaves.</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><rect x="2" y="6" width="40" height="20" rx="2" fill="#9A9A9A"/><circle cx="50" cy="8" r="8" fill="#fff" stroke="#D9822B" stroke-width="2.5"/><text x="50" y="12" font-size="11" font-weight="700" text-anchor="middle" fill="#D9822B">?</text></svg><span>Grey train with "?": broken down, cause not known yet. The radio reports the cause and an estimate later.</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><path d="M4 10V4H96V10" fill="none" stroke="#3f8f52" stroke-width="1.5"/><text x="50" y="22" font-size="11" font-weight="700" text-anchor="middle" fill="#3f8f52">3:50</text></svg><span>Bracket: time gap to the train ahead. Green: on plan. Amber: drifting. Red: far too big, riders pile up.</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><circle cx="8" cy="16" r="3" fill="currentColor"/><circle cx="16" cy="16" r="3" fill="currentColor"/><circle cx="24" cy="16" r="3" fill="currentColor"/><text x="34" y="20" font-size="11" font-weight="700" fill="currentColor">6</text><circle cx="58" cy="16" r="3" fill="#C0392B"/><circle cx="66" cy="16" r="3" fill="#C0392B"/><text x="76" y="20" font-size="11" font-weight="700" fill="#C0392B">45</text></svg><span>Dots: riders waiting at a station (one dot is 2 riders; the number is exact). Above the line go east, below go west. Red: more than half a train waiting.</span></li></ul>
+    <ul class="keylist"><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><rect x="2" y="6" width="40" height="20" rx="2" fill="#E5423B"/><path d="M42 6l8 10-8 10z" fill="#E5423B"/><circle cx="11" cy="15" r="7" fill="#fff"/><text x="11" y="19" font-size="10" font-weight="700" text-anchor="middle" fill="#E5423B">3</text><text x="30" y="19" font-size="11" font-weight="700" text-anchor="middle" fill="#fff">42</text><rect x="4" y="22" width="20" height="3" fill="#fff"/></svg><span>A train heading right (east). White disc: train number. Big number: riders on board. White bar: how full (a train holds 80). Trains heading left (west) run below the line.</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><rect x="2" y="6" width="40" height="20" rx="2" fill="#E5423B" stroke="#D9822B" stroke-width="3"/><rect x="58" y="6" width="40" height="20" rx="3" fill="none" stroke="#E5423B" stroke-dasharray="4 3" stroke-width="1.5" opacity=".7"/></svg><span>Amber outline: more than a minute off the timetable. The dashed box is where that train should be right now.</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><rect x="2" y="4" width="48" height="24" rx="8" fill="none" stroke="#2F6FDB" stroke-width="2.5" stroke-dasharray="5 3"/><rect x="8" y="8" width="36" height="16" rx="2" fill="#E5423B"/></svg><span>Blue dashed outline: selected. Orders go to the selected trains only.</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><rect x="2" y="8" width="56" height="16" rx="8" fill="#fff" stroke="#2F6FDB" stroke-width="1.5"/><text x="30" y="20" font-size="10" font-weight="700" text-anchor="middle" fill="#2F6FDB">hold +0:30</text><rect x="62" y="8" width="56" height="16" rx="8" fill="#2F6FDB"/><text x="90" y="20" font-size="10" font-weight="700" text-anchor="middle" fill="#fff">held 0:22</text></svg><span>Hold: "hold +0:30" will wait at its next station; "held" is waiting now (a blue ring drains as the hold runs out).</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><rect x="2" y="8" width="90" height="16" rx="8" fill="#7B4FD6"/><text x="47" y="20" font-size="10" font-weight="700" text-anchor="middle" fill="#fff">express: skip 2</text></svg><span>Express: runs through the next stations without stopping. Riders for those stations ride on and lose time.</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><rect x="2" y="8" width="44" height="16" rx="8" fill="#fff" stroke="#C0392B" stroke-width="1.5"/><text x="24" y="20" font-size="10" font-weight="700" text-anchor="middle" fill="#C0392B">signal</text></svg><span>Signal: stopped on the track because the train ahead is too close. It moves when that train does.</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><rect x="2" y="8" width="36" height="16" rx="8" fill="#fff" stroke="#8a877f" stroke-width="1.5"/><text x="20" y="20" font-size="10" font-weight="700" text-anchor="middle" fill="#8a877f">0:14</text><rect x="44" y="8" width="56" height="16" rx="8" fill="#fff" stroke="#8a877f" stroke-width="1.5"/><text x="72" y="20" font-size="10" font-weight="700" text-anchor="middle" fill="#8a877f">dep 1:05</text></svg><span>Grey tags: how long the doors have been open; at the end of the line, time until it leaves.</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><rect x="2" y="6" width="40" height="20" rx="2" fill="#9A9A9A"/><circle cx="50" cy="8" r="8" fill="#fff" stroke="#D9822B" stroke-width="2.5"/><text x="50" y="12" font-size="11" font-weight="700" text-anchor="middle" fill="#D9822B">?</text></svg><span>Grey train with "?": broken down, cause not known yet. The radio names the cause within about a minute, then the driver estimates the time left. The strip above the map shows how long each cause usually takes (band) and how long the train has been stopped (line).</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><path d="M4 10V4H96V10" fill="none" stroke="#3f8f52" stroke-width="1.5"/><text x="50" y="22" font-size="11" font-weight="700" text-anchor="middle" fill="#3f8f52">3:50</text></svg><span>Bracket: time gap to the train ahead. Green: on plan. Amber: drifting. Red: far too big, riders pile up.</span></li><li><svg viewBox="0 0 120 32" width="120" height="32" aria-hidden="true"><circle cx="8" cy="16" r="3" fill="currentColor"/><circle cx="16" cy="16" r="3" fill="currentColor"/><circle cx="24" cy="16" r="3" fill="currentColor"/><text x="34" y="20" font-size="11" font-weight="700" fill="currentColor">6</text><circle cx="58" cy="16" r="3" fill="#C0392B"/><circle cx="66" cy="16" r="3" fill="#C0392B"/><text x="76" y="20" font-size="11" font-weight="700" fill="#C0392B">45</text></svg><span>Dots: riders waiting at a station (one dot is 2 riders; the number is exact). Above the line go east, below go west. Red: more than half a train waiting.</span></li></ul>
     <p><button class="go" id="keyClose">Got it</button></p>
   </div>
 </div>
@@ -249,6 +267,7 @@
 
 <script src="config/game.config.js"></script>
 <script src="config/levels.config.js"></script>
+<script src="src/shift.js"></script>
 <script src="src/sim.js"></script>
 <script src="src/render.js"></script>
 <script src="src/main.js"></script>

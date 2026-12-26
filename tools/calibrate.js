@@ -3,7 +3,8 @@
  *
  *   node tools/calibrate.js
  *
- * For every level it plays the shift twice with the real sim:
+ * For every level it plays several shifts (different trouble), each twice,
+ * with the real sim:
  *   1. do nothing (the baseline the game scores you against)
  *   2. a simple automatic dispatcher that holds a train at a station when
  *      the gap behind it is much bigger than the gap ahead of it
@@ -33,10 +34,12 @@ function autoDispatch(sim) {
   }
 }
 
-for (const level of LEVELS) {
-  const base = Sim.runDoNothing(CONFIG, level);
+// Each shift number brings different trouble, so play several per level.
+const SHIFTS = [101, 202, 303, 404, 505, 606];
+for (const level of LEVELS) for (const shift of SHIFTS) {
+  const base = Sim.runDoNothing(CONFIG, level, { shift });
   const baseGoal = base;
-  const sim = new Sim(CONFIG, level, {});
+  const sim = new Sim(CONFIG, level, { shift });
   let maxLoad = 0, worstGap = 0;
   while (!sim.done) {
     autoDispatch(sim);
@@ -57,7 +60,7 @@ for (const level of LEVELS) {
   const ok = appeared === waiting + riding + finished && problems === 0;
   const gain = 1 - m.cost / base.cost;
   console.log(
-    `L${level.id} ${level.name.padEnd(18)} C=${sim.line.C}s H=${Math.round(sim.line.H)}s riders=${m.riders}` +
+    `L${level.id} ${level.name.padEnd(18)} shift ${shift}: ${sim.incidents.map((i) => i.cause + ' ' + Math.round((i.end ?? sim.t) - i.start) + 's').join(', ')} | C=${sim.line.C}s H=${Math.round(sim.line.H)}s riders=${m.riders}` +
     ` | baseline cost ${base.cost.toFixed(0)} avgWait ${base.avgWait.toFixed(0)}s` +
     ` | auto cost ${m.cost.toFixed(0)} avgWait ${m.avgWait.toFixed(0)}s gain ${(gain * 100).toFixed(1)}%` +
     ` | star limits ${sim.tiers.join("/")}s worst gap: none ${Math.round(baseGoal.worstHeadway)}s (${baseGoal.stars}★) auto ${Math.round(m.worstHeadway)}s (${m.stars}★)` +
