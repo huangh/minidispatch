@@ -61,23 +61,29 @@
   // Starting, restarting and ending a game
   // ===================================================================
 
-  function newGame(level, hard) {
+  /** A new shift number: decides the yard and what goes wrong (src/shift.js). */
+  const newShift = () => 1 + Math.floor(Math.random() * 99999);
+
+  /** Start a shift. Pass a shift number to play that exact shift again. */
+  function newGame(level, hard, shift = newShift()) {
+    // Remember earlier tries at the same shift, to compare at the end.
+    if (!ui.baseline || ui.level !== level || ui.sim.shift !== shift) ui.lastTry = null;
     ui.level = level;
     ui.hard = hard;
-    // Yard for this game: the level's or config's if set, otherwise a
-    // fresh random pick each game (usually an end, sometimes the middle).
-    const yard = Sim.pickYard(CONFIG, level, Math.random);
-    ui.sim = new Sim(CONFIG, level, { hard, yard });
-    // The baseline is the exact same level (same yard), played with no
-    // commands. It is cheap (well under a second) because the sim has no drawing.
-    ui.baseline = Sim.runDoNothing(CONFIG, level, { yard });
+    ui.sim = new Sim(CONFIG, level, { hard, shift });
+    // The baseline is the exact same shift (same yard, same trouble), played
+    // with no commands. It is cheap (well under a second) because the sim
+    // has no drawing.
+    ui.baseline = Sim.runDoNothing(CONFIG, level, { shift });
     ui.selected.clear();
     ui.focus = null;
     ui.histBand = null;
     ui.radioSeen = 0;
     ui.ended = false;
+    $('news').hidden = true;
     $('radio').innerHTML = '';
     $('title').textContent = 'Level ' + level.id + ': ' + level.name + (hard ? ' (hard)' : '');
+    lastHistKey = '';
     $('start').classList.remove('show');
     $('end').classList.remove('show');
     setPaused(false);
@@ -104,10 +110,24 @@
       row('Rider minutes on board', Math.round(you.rideMin), Math.round(base.rideMin));
     const t = you.tiers;
     const next = you.stars < 3 ? 'For ' + starsText(you.stars + 1) + ' keep every gap under ' + fmt(t[you.stars]) + '.' : 'Every gap stayed under the goal.';
-    $('endNote').textContent = 'Your longest gap was ' + fmt(you.worstHeadway) + '. ' + next;
+    const was = ui.lastTry;
+    $('endNote').textContent = 'Your longest gap was ' + fmt(you.worstHeadway) + '. ' + next +
+      (was ? ' Last try at this shift: longest gap ' + fmt(was.worstHeadway) + ', stars: ' + starsText(was.stars) + ', average wait ' + fmt(was.avgWait) + '.' : '');
+    ui.lastTry = you;
+    // What this shift had in store, now that it can't spoil anything.
+    const sim = ui.sim;
+    $('happened').innerHTML = sim.log.filter((e) => e.type === 'incident' || e.type === 'surge').map((e) => {
+      const at = '<b>' + clock(e.t).slice(0, 5) + '</b> ';
+      if (e.type === 'surge') return '<li>' + at + 'Extra riders at ' + esc(sim.line.names[e.station]) + ' for ' + fmt(e.duration) + '.</li>';
+      const i = sim.incidents.find((x) => x.train === e.train && Math.abs(x.start - e.t) < 1);
+      return '<li>' + at + 'Train ' + i.train + ' stopped ' + esc(i.where) + ' for ' + fmt(e.duration) + '. ' + esc(i.cause) +
+        (i.usual ? ', usually ' + range(i.usual) : '') + '.</li>';
+    }).join('');
+    $('shiftNo').textContent = 'Shift number ' + sim.shift + '. Replay it to try other orders on the same trouble.';
     $('end').classList.add('show');
   }
 
+  const range = (r) => fmt(r[0]) + ' to ' + fmt(r[1]);
   const starsText = (n) => (n ? '★'.repeat(n) : 'none');
   const starsHtml = (n) => [0, 1, 2].map((i) => (i < n ? '★' : '<span class="off">★</span>')).join('');
 
@@ -134,7 +154,10 @@
       const before = sim.radio.length;
       sim.advance(budget);
       // Auto-pause when an incident is reported so the player can react.
-      if (CONFIG.ui.autoPauseOnIncident && sim.radio.slice(before).some((m) => m.kind === 'bad')) setPaused(true);
+      // and again when its cause is known, because that changes the decision.
+      const fresh = sim.radio.slice(before);
+      if ((CONFIG.ui.autoPauseOnIncident && fresh.some((m) => m.kind === 'bad')) ||
+          (CONFIG.ui.autoPauseOnCause && fresh.some((m) => m.kind === 'news'))) setPaused(true);
       if (sim.done) endGame();
     }
     if (sim) {
@@ -173,11 +196,12 @@
     // Goal: longest gap between trains so far, and the stars it still allows.
     $('kGap').innerHTML = fmt(m.worstHeadway) + ' <span class="kstars">' + starsHtml(m.stars) + '</span>';
     $('goal').innerHTML = 'Goal: keep every gap between trains under <b>' + fmt(m.tiers[2]) + '</b> for ★★★ (' + fmt(m.tiers[1]) + ' ★★, ' + fmt(m.tiers[0]) + ' ★). ' +
-      'Stars can only go down, so watch the red brackets.';
+      'A breakdown raises these limits while it lasts.';
     renderHistory();
     renderEstimate();
     $('kRiders').textContent = ui.hard ? '?' : m.onPlatforms; // same riders as the dots on the map
     updateDepot();
+    updateNews();
     // Self-check status (see Sim.validate). Should always say OK.
     const chk = $('checks');
     chk.textContent = sim.problems.length ? 'Self-check: ' + sim.problems.length + ' problem(s), see console' : 'Self-check: OK';
@@ -262,6 +286,37 @@
     if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
   }
 
+  /**
+   * Breakdown strip above the map: what the player knows about the current
+   * (or last) breakdown. One row per possible cause on a shared time scale:
+   * the band is how long that cause usually takes, the line is how long the
+   * train has been stopped. Before the cause is known every row is live;
+   * afterwards the others fade. It never shows how long the stop will
+   * really last. The number of rows stays the same so the map doesn't jump.
+   */
+  function updateNews() {
+    const sim = ui.sim, el = $('news');
+    const inc = [...sim.incidents].reverse().find((i) => i.end === null) || sim.incidents[sim.incidents.length - 1];
+    el.hidden = !inc;
+    if (!inc) return;
+    const over = inc.end !== null, gone = (over ? inc.end : sim.t) - inc.start;
+    const list = sim.causesOf(inc), all = list.reduce((a, c) => a + c.weight, 0);
+    const scale = Math.max(gone, inc.estimated ? inc.estimate : 0, ...list.map((c) => c.usual[1])) * 1.05;
+    const pos = (v) => (Math.min(1, v / scale) * 100).toFixed(1) + '%';
+    const head = over ? 'Train ' + inc.train + ' is moving again after ' + fmt(gone) + (inc.revealed ? '.' : '. Cause never reported.')
+      : 'Train ' + inc.train + ' stopped ' + fmt(gone) + ' ago: ' + (inc.revealed ? inc.cause.toLowerCase() + '.' : 'cause unknown.');
+    const left = inc.start + inc.estimate - sim.t;
+    const note = over ? '' : inc.estimated ? (left > 7 ? 'Driver expects about ' + fmt(Math.round(left / 15) * 15) + ' more.' : 'Should move any moment.')
+      : inc.revealed ? 'Bar: usual time, not a promise. Estimate soon.'
+      : 'Act now, or wait for the radio to name the cause?';
+    const html = '<p><b>' + esc(head) + '</b> <span class="muted">' + note + '</span></p>' + list.map((c) =>
+      '<div class="cause' + (inc.revealed && c.label !== inc.cause ? ' out' : '') + '"><span>' + esc(c.label) + '</span><span class="muted">' +
+      (inc.revealed ? '' : Math.round((c.weight / all) * 100) + '%') + '</span><div class="track"><i style="left:' + pos(c.usual[0]) + ';right:calc(100% - ' + pos(c.usual[1]) + ')"></i>' +
+      '<u style="left:' + pos(gone) + '"></u></div><span class="t">' + fmt(c.usual[0]) + '–' + fmt(c.usual[1]) + '</span></div>').join('');
+    el.classList.toggle('over', over);
+    if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
+  }
+
   /** Append any new radio messages (newest on top). */
   function updateRadio() {
     const sim = ui.sim, list = $('radio');
@@ -328,7 +383,7 @@
     const out = [], c = sim.cfg, late = sim.lateness(tr);
     const ahead = sim.order().length > 1 ? sim.leader(tr) : null;
     out.push('The number in the white disc is the train; the big number is riders on board. The white bar along the bottom shows how full it is (' + tr.riders.length + ' of ' + c.trains.capacity + ').');
-    if (sim.t < tr.stuckUntil) out.push(tr.incident && tr.incident.revealed ? 'Grey and pulsing: broken down (' + tr.incident.cause.toLowerCase() + '). The red tag is the driver\'s estimate.' : 'Grey with a "?": stopped, cause not known yet. The radio will report it.');
+    if (sim.t < tr.stuckUntil) out.push(tr.incident && tr.incident.revealed ? 'Grey and pulsing: broken down (' + tr.incident.cause.toLowerCase() + '). The red tag is ' + (tr.incident.estimated ? 'the driver\'s estimate of the time left.' : 'how long it has been stopped.') : 'Grey with a "?": stopped, cause not known yet. The radio will report it.');
     if (Math.abs(late) >= c.ui.lateWarn && sim.t >= tr.stuckUntil) out.push('Amber outline: ' + fmt(Math.abs(late)) + (late > 0 ? ' late' : ' early') + ' against the timetable. The dashed box on the line is where it should be now.');
     if (tr.pendingHold > 0) out.push('Blue "hold" tag: will wait ' + fmt(tr.pendingHold) + ' extra at its next station.');
     if (tr.mode !== 'run' && tr.holdTotal > 0) out.push('Blue ring and "held" tag: kept at the platform by your hold; the ring empties as it runs out.');
@@ -635,7 +690,7 @@
   });
   $('go').onclick = () => newGame(pickedLevel, $('hardChk').checked);
   $('again').onclick = () => newGame(ui.level, ui.hard);
-  $('restart').onclick = () => newGame(ui.level, ui.hard);
+  $('replay').onclick = $('restart').onclick = () => newGame(ui.level, ui.hard, ui.sim.shift);
   $('menu').onclick = showMenu;
   $('keyBtn').onclick = () => { $('key').classList.add('show'); setPaused(true); };
   $('keyClose').onclick = () => $('key').classList.remove('show');

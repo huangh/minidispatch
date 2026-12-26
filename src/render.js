@@ -425,6 +425,7 @@
       if (stuck && tr.incident) {
         const inc = tr.incident;
         if (!inc.revealed) { const q = V ? this.P(tp.a - 20, out * (this.L.train + 14)) : { x: x + 26, y: y + out * 12 }; this.badge(q.x, q.y, '?', c.late); }
+        else if (!inc.estimated) this.tag(tx, ty, 'stopped ' + fmt(sim.t - inc.start), c.bad, true);
         else this.tag(tx, ty, '~' + fmt(Math.max(0, inc.start + inc.estimate - sim.t)), c.bad, true);
       } else if (ui.preview && ui.preview.has(tr.id)) {
         this.tag(tx, ty, ui.preview.get(tr.id), c.you, false); // e.g. "+0:30" or "skip 2"
