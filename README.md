@@ -8,9 +8,12 @@ up, riders wait. You hold trains at stations to space them out again.
 Open `index.html` in a browser. That's it: no install, no build, no server.
 Everything runs client side.
 
-- Start with **level 1, First trains**: an early morning where trains leave the yard one at a time
-  (the strip under the map shows when). The yard moves each game: usually an end of the line,
-  sometimes a middle stop, which sends trains out both ways. Levels 2-4 are busier scenarios.
+- Start with **level 1, First trains**: an early morning with every train in the yard. Press **Send**
+  to let one out; the timetable's time is only a suggestion. The yard moves each game: usually an end of the line,
+  sometimes a middle stop, where you also pick the direction. Levels 2-4 are busier scenarios.
+- Under each Send button is the time to the train **ahead** and **behind** if it goes now. A train keeps
+  the spacing you gave it. Waiting past the timetable counts towards your longest gap.
+- Every level has one **spare train** in the yard. Send it when a gap opens near the yard.
 - **Tap a train** to select it (tap again to drop it), or **drag a box** around several
   (on a phone: press **Box select** first, so the page still scrolls normally).
 - A tap selects only that train; shift-click (or Box select) for several. Orders go to selected trains only.
@@ -21,7 +24,7 @@ Everything runs client side.
 - **Phone held upright:** the map turns vertical, with the line down the left side (or the right:
   a setting on the start screen). Rotate any time; the game carries on as it was.
 - **Key** explains every mark on the map; tapping a train explains its current marks.
-- **Space** pauses. **1-4** change speed. **H / C / R** are the commands, **Esc** clears.
+- **Space** pauses. **1-4** change speed. **S** sends a train (**A** / **D** pick the direction from a middle yard). **H / C / R** are the commands, **Esc** clears.
 - Tap a **station** to see its recent dwells. In **hard mode** crowding is hidden:
   tapping a station asks staff, who report back after a delay.
 - **Goal:** keep every gap between trains under the level's limit (shown above the map).
@@ -40,6 +43,7 @@ Everything runs client side.
 | Levels: events (breakdowns, crowd surges), empty start from the depot, demand ramp, per-level config overrides | `config/levels.config.js` |
 | Player commands (labels, keys, hold vs release, same vs cascade) | `commands` in `config/game.config.js` |
 | Yard: fixed station or random (and how often it's at an end) | `depot.yard`, `depot.endChance` in `game.config.js`; `yard` in a level |
+| Manual dispatch on or off, loading time, spare trains, grace for the first train | `depot.manual`, `depot.loadTime`, `depot.spares`, `depot.firstTrainGrace` in `game.config.js` |
 | Star limits (longest gap as a multiple of the timetable headway) | `score.headwayTiers`, per level in `levels.config.js` |
 | Made-up history (band length, days, noise) and per-level overrides | `history` in `game.config.js`, `history.overrides` in a level |
 | Estimate table (stops shown, assumptions) | `forecast` in `game.config.js` |

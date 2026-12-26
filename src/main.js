@@ -67,9 +67,9 @@
     // Yard for this game: the level's or config's if set, otherwise a
     // fresh random pick each game (usually an end, sometimes the middle).
     const yard = Sim.pickYard(CONFIG, level, Math.random);
-    ui.sim = new Sim(CONFIG, level, { hard, yard });
+    ui.sim = new Sim(CONFIG, level, { hard, yard, manual: true });
     // The baseline is the exact same level (same yard), played with no
-    // commands. It is cheap (well under a second) because the sim has no drawing.
+    // commands and with trains leaving the yard on the timetable. It is cheap (well under a second) because the sim has no drawing.
     ui.baseline = Sim.runDoNothing(CONFIG, level, { yard });
     ui.selected.clear();
     ui.focus = null;
@@ -95,7 +95,7 @@
     const row = (label, a, b) => '<div>' + label + '</div><div><b>' + a + '</b></div><div>' + b + '</div>';
     const pct = (x) => Math.round(x * 100) + '%';
     $('cmp').innerHTML =
-      '<div class="h"></div><div class="h">You</div><div class="h">Doing nothing</div>' +
+      '<div class="h"></div><div class="h">You</div><div class="h">' + (ui.sim.manual && ui.level.startEmpty ? 'Just the timetable' : 'Doing nothing') + '</div>' +
       row('Longest gap between trains', fmt(you.worstHeadway), fmt(base.worstHeadway)) +
       row('Stars', starsText(you.stars), starsText(base.stars)) +
       row('Gaps under ' + fmt(you.goal), pct(you.keptShare), pct(base.keptShare)) +
@@ -250,17 +250,67 @@
     if (b) { ui.estCmdId = b.dataset.est; renderEstimate(true); }
   });
 
-  /** "Depot" strip: trains not yet out, with their departure times. */
+  // -------------------------------------------------------------------
+  // Yard panel: trains not yet out. With manual dispatch it has a Send
+  // button per direction; otherwise it lists when each train leaves.
+  // -------------------------------------------------------------------
   function updateDepot() {
     const sim = ui.sim, el = $('depot');
-    const waiting = sim.trains.filter((tr) => tr.mode === 'depot').sort((a, b) => a.depAt - b.depAt);
+    const waiting = sim.trains.filter((tr) => tr.mode === 'depot' && (sim.manual || !tr.spare)).sort((a, b) => a.depAt - b.depAt);
     el.hidden = !waiting.length;
+    el.classList.toggle('manual', sim.manual);
+    // On phones the panel under the map sticks to the bottom of the screen
+    // while there is something in it to press.
+    $('dock').classList.toggle('pin', (sim.manual && waiting.length > 0) || ui.selected.size > 0);
+    $('dock').classList.toggle('ordering', ui.selected.size > 0);
     if (!waiting.length) return;
+    if (sim.manual) { updateSendPanel(sim, el); return; }
     const both = sim.yard > 0 && sim.yard < sim.line.N - 1; // middle yard: say which way each goes
     const html = '<b>Yard: ' + sim.line.names[sim.yard] + '</b> ' + waiting.map((tr) => '<span class="chip">Train ' + tr.id + ' <span class="muted">leaves ' +
       clock(tr.depAt).slice(0, 5) + (both ? (sim.dirOf(tr.entryS) === 0 ? ' east →' : ' ← west') : '') + '</span></span>').join('');
     if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
   }
+
+  /**
+   * The Send buttons. They are built once per game and then only their
+   * text changes, so a button is never replaced under your finger.
+   */
+  function updateSendPanel(sim, el) {
+    const stops = sim.yardStops();
+    if (el.sim !== sim) {
+      el.sim = sim;
+      el.dataset.html = '';
+      el.innerHTML = '<div class="yardLine"><b id="yardName"></b> <span id="yardWhen"></span></div><div class="sends">' +
+        stops.map((p) => '<button class="send" data-send="' + p + '"><b></b><small></small></button>').join('') + '</div>';
+    }
+    const put = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+    const left = sim.yardTrains(), queued = sim.trains.filter((tr) => tr.mode === 'depot' && tr.sent);
+    const spares = left.filter((tr) => tr.spare).length, due = left.length - spares;
+    put($('yardName'), 'Yard at ' + sim.line.names[sim.yard] + ': ' +
+      [due ? due + ' train' + (due === 1 ? '' : 's') : '', spares ? spares + ' spare' : ''].filter(Boolean).join(' + ') + (left.length ? '' : 'empty'));
+    const slot = sim.nextSlot(), H = sim.line.H;
+    const to = slot && stops.length > 1 ? ' to ' + sim.endName(slot.p) : '';
+    const wait = slot ? slot.at - sim.t : 0;
+    // "Now" for a few seconds either side; long past its time, a train is
+    // simply being kept back.
+    const isDue = !!slot && wait <= 5 && wait >= -H;
+    put($('yardWhen'), queued.length ? 'Train ' + queued[0].id + ' is waiting for the platform to clear.'
+      : slot ? (wait > 5 ? 'Timetable: next' + to + ' in ' + fmt(wait) : wait > -10 ? 'Timetable: next' + to + ' now'
+        : isDue ? 'Timetable: next' + to + ' was ' + fmt(-wait) + ' ago' : 'Kept back. Send to fill a gap.')
+        : left.length ? 'Send it to fill a gap.' : '');
+    $('yardWhen').classList.toggle('due', isDue);
+    const g = (v) => (v === null ? 'none' : fmt(v));
+    el.querySelectorAll('button.send').forEach((b) => {
+      const p = +b.dataset.send, v = sim.sendPreview(p), dir = sim.dirOf(p);
+      put(b.firstChild, 'Send to ' + sim.endName(p) + ' ' + (renderer.vertical ? '↓↑' : '→←')[dir]);
+      put(b.lastChild, 'Ahead ' + g(v.ahead) + ' · behind ' + g(v.behind));
+      b.disabled = !left.length || ui.ended;
+      b.title = 'If train ' + (left[0] ? left[0].id : '') + ' goes now: time since the train before it at this platform, and until the next one gets here (estimates). Even is good.';
+      b.classList.toggle('due', isDue && slot.p === p);
+    });
+  }
+  function send(p) { if (ui.sim && !ui.ended) { ui.sim.sendTrain(p); updateDepot(); } }
+  $('depot').addEventListener('click', (e) => { const b = e.target.closest('button[data-send]'); if (b) send(+b.dataset.send); });
 
   /** Append any new radio messages (newest on top). */
   function updateRadio() {
@@ -297,7 +347,7 @@
       const dir = sim.dirOf(tr.s) === 0 ? 'eastbound' : 'westbound';
       $('infoTitle').textContent = 'Train ' + tr.id;
       if (tr.mode === 'depot') {
-        el.innerHTML = '<p>In the yard. Leaves ' + names[sim.stationOf(tr.entryS)] + ' ' + (sim.dirOf(tr.entryS) === 0 ? 'eastbound' : 'westbound') + ' at ' + clock(tr.depAt).slice(0, 5) + '.</p>';
+        el.innerHTML = '<p>In the yard. Leaves ' + names[sim.stationOf(tr.entryS)] + ' ' + (sim.dirOf(tr.entryS) === 0 ? 'eastbound' : 'westbound') + (sim.manual ? '' : ' at ' + clock(tr.depAt).slice(0, 5)) + '.</p>';
         return;
       }
       const where = tr.mode === 'run' ? 'running ' + sim.describeWhere(tr).replace('at ', 'near ') : (tr.mode === 'layover' ? (sim.atTerminal(tr) ? 'turning around at ' : 'starting service at ') : 'at ') + names[sim.stationOf(tr.stopP)];
@@ -596,6 +646,14 @@
     if (e.key === '-') { changeAmount(-1); return; }
     const n = parseInt(e.key, 10);
     if (n >= 1 && n <= CONFIG.ui.speeds.length) { setSpeed(n - 1); return; }
+    // S sends the next train (from a middle yard: the timetable's way).
+    // A and D pick the way: A = towards the west end, D = the east end.
+    if (ui.sim && ui.sim.manual) {
+      const key = e.key.toLowerCase(), stops = ui.sim.yardStops(), slot = ui.sim.nextSlot();
+      if (key === 's') { send(slot ? slot.p : stops[0]); return; }
+      const p = stops.find((x) => ui.sim.dirOf(x) === (key === 'd' ? 0 : 1));
+      if ((key === 'a' || key === 'd') && p !== undefined) { send(p); return; }
+    }
     const cmd = CONFIG.commands.find((c) => c.key === e.key.toLowerCase());
     if (cmd) runCommand(cmd);
   });

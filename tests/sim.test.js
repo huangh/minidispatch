@@ -196,7 +196,7 @@ test('early-morning level: empty line, trains leave one by one, one headway apar
 test('early-morning level: no false giant gap while trains are still in the depot', () => {
   const level = LEVELS.find((l) => l.startEmpty);
   const sim = new Sim(CONFIG, level, {});
-  while (sim.trains.some((t) => t.mode === 'depot')) {
+  while (sim.trains.some((t) => t.mode === 'depot' && !t.spare)) {
     sim.step(DT);
     for (const p of sim.gapPairs()) assert.ok(p.gap < sim.line.H * 2, `gap ${p.gap} at t=${sim.t} between ${p.tr.id} and ${p.lead.id}`);
   }
@@ -211,7 +211,7 @@ test('yard: every station works as the yard; middle yards send trains both ways;
   for (let y = 0; y < N; y++) {
     const sim = new Sim(CONFIG, calm, { yard: y });
     assert.equal(sim.yard, y);
-    while (sim.trains.some((t) => t.mode === 'depot')) {
+    while (sim.trains.some((t) => t.mode === 'depot' && !t.spare)) {
       sim.step(DT);
       for (const p of sim.gapPairs()) assert.ok(p.gap < sim.line.H * 2, `yard ${y}: gap ${p.gap} at t=${sim.t}`);
     }
@@ -219,14 +219,14 @@ test('yard: every station works as the yard; middle yards send trains both ways;
     assert.deepEqual(sim.problems, [], `yard ${y} self-check`);
     const deploys = sim.log.filter((e) => e.type === 'deploy');
     assert.equal(deploys.length, CONFIG.trains.count);
-    const dirs = new Set(sim.trains.map((t) => sim.dirOf(t.entryS)));
+    const dirs = new Set(sim.trains.filter((t) => !t.spare).map((t) => sim.dirOf(t.entryS)));
     const stations = new Set(sim.trains.map((t) => sim.stationOf(t.entryS)));
     assert.deepEqual([...stations], [y], `yard ${y}: trains enter at the yard`);
     assert.equal(dirs.size, y === 0 || y === N - 1 ? 1 : 2, `yard ${y}: directions`);
     const first = sim.log.filter((e) => e.type === 'depart' && e.station === y)[0];
     assert.ok(Math.abs(first.t - sim.cfg.depot.firstDeparture) <= 1, `yard ${y}: first out at ${first.t}`);
     assert.deepEqual(sim.trains.map((t) => t.id), sim.trains.map((_, i) => i + 1));
-    for (let i = 1; i < sim.trains.length; i++) assert.ok(sim.trains[i].firstDep >= sim.trains[i - 1].firstDep, 'numbered in leaving order');
+    for (let i = 1; i < CONFIG.trains.count; i++) assert.ok(sim.trains[i].firstDep >= sim.trains[i - 1].firstDep, 'numbered in leaving order');
     // with no incident, no scored gap should be much over the timetable headway
     const worst = Math.max(...sim.headways.map((h) => h.hw));
     assert.ok(worst < sim.line.H * 1.5, `yard ${y}: worst scored gap ${worst} vs headway ${sim.line.H}`);
@@ -467,4 +467,109 @@ test('estimate: departure times are close to what really happens (median within 
   }
   errs.sort((a, b) => a - b);
   assert.ok(errs[errs.length >> 1] < 30, `median error ${errs[errs.length >> 1]}`);
+});
+
+// ---------------------------------------------------------------------
+// Manual dispatch: the player sends trains from the yard
+// ---------------------------------------------------------------------
+
+/** Level 1 with a player, optionally from a given yard and without its breakdown. */
+const manualSim = (yard, extra) => new Sim(CONFIG, { ...LEVELS[0], ...extra }, { manual: true, yard });
+
+/** Play to the end, sending each train when the timetable suggests it. */
+const sendOnTime = (sim) => runToEnd(sim, (s) => { const q = s.nextSlot(); if (q && s.t >= q.at) s.sendTrain(q.p); });
+
+test('manual: nothing leaves until sent, and never sending earns no stars', () => {
+  const sim = runToEnd(manualSim(0));
+  assert.equal(sim.active().length, 0);
+  assert.equal(sim.metrics().stars, 0);
+  assert.deepEqual(sim.problems, []);
+});
+
+test('manual: waiting past the timetable makes the longest gap grow second by second', () => {
+  for (const y of [0, 3, 7]) {
+    const sim = manualSim(y);
+    const start = sim.nextSlot().at + CONFIG.depot.loadTime; // first planned departure
+    const grace = CONFIG.depot.firstTrainGrace;
+    sim.advance(start + grace - sim.t);
+    assert.equal(sim.metrics().worstHeadway, 0, 'on time so far: nothing counted');
+    sim.advance(100);
+    const a = sim.metrics().worstHeadway;
+    assert.ok(Math.abs(a - (sim.line.H + 100)) < 1, `yard ${y}: ${a}`);
+    sim.advance(60);
+    assert.ok(Math.abs(sim.metrics().worstHeadway - a - 60) < 1);
+  }
+});
+
+test('manual: sending on the timetable matches the timetable run for every yard', () => {
+  for (let y = 0; y < cfgFor(LEVELS[0]).line.stations; y++) {
+    const m = sendOnTime(manualSim(y)).metrics(), base = Sim.runDoNothing(CONFIG, LEVELS[0], { yard: y });
+    assert.ok(Math.abs(m.worstHeadway - base.worstHeadway) <= 10, `yard ${y}: ${m.worstHeadway} vs ${base.worstHeadway}`);
+    assert.equal(m.stars, base.stars);
+  }
+});
+
+test('manual: the chosen moment and direction stick', () => {
+  const sim = manualSim(3, { events: [] });
+  sim.advance(10);
+  const west = sim.yardStops()[1];
+  const tr = sim.sendTrain(west);
+  assert.equal(tr.id, 1);
+  while (tr.mode !== 'run') sim.step(DT);
+  assert.equal(sim.dirOf(tr.s), 1);
+  assert.ok(Math.abs(sim.t - (10 + CONFIG.depot.loadTime)) < 1, `left at ${sim.t}`);
+  assert.ok(Math.abs(sim.lateness(tr)) < 2, 'on its own timetable');
+  assert.equal(sim.sendTrain(99), null, 'only yard stops are allowed');
+});
+
+test('manual: a sent train waits for a clear platform, then follows safely', () => {
+  const sim = manualSim(0);
+  const a = sim.sendTrain(0), b = sim.sendTrain(0);
+  sim.advance(5);
+  assert.equal(a.mode, 'layover');
+  assert.ok(b.sent && b.mode === 'depot', 'second train still in the yard');
+  runToEnd(sim);
+  assert.notEqual(b.mode, 'depot');
+  assert.deepEqual(sim.problems, []);
+});
+
+test('spare: every level has one, it stays in the yard until sent, and fills a gap', () => {
+  for (const level of LEVELS) {
+    const sim = new Sim(CONFIG, level, { manual: true, yard: 3 });
+    assert.equal(sim.trains.filter((t) => t.spare).length, CONFIG.depot.spares);
+  }
+  const L = LEVELS[1];
+  const idle = runToEnd(new Sim(CONFIG, L, { manual: true, yard: 3 }));
+  assert.equal(idle.trains[7].mode, 'depot');
+  assert.deepEqual(idle.metrics(), Sim.runDoNothing(CONFIG, L, { yard: 3 }), 'unused spare changes nothing');
+  const used = runToEnd(new Sim(CONFIG, L, { manual: true, yard: 3 }), (s) => {
+    for (const p of s.yardStops()) { const v = s.sendPreview(p); if (Math.min(v.ahead, v.behind) > s.line.H * 0.8) s.sendTrain(p); }
+  });
+  assert.notEqual(used.trains[7].mode, 'depot');
+  assert.ok(used.metrics().worstHeadway < idle.metrics().worstHeadway - 60);
+  assert.deepEqual(used.problems, []);
+});
+
+test('send preview: the gaps it shows are about what then happens', () => {
+  const errs = [];
+  for (const y of [0, 2, 3, 5, 7]) for (const T of [500, 900]) {
+    const sim = new Sim(CONFIG, { ...LEVELS[1], events: [] }, { manual: true, yard: y });
+    sim.advance(T);
+    const p = sim.yardStops()[0], v = sim.sendPreview(p), k = sim.stationOf(p), dir = sim.dirOf(p);
+    const tr = sim.sendTrain(p);
+    sim.advance(900);
+    const deps = sim.log.filter((e) => e.type === 'depart' && e.station === k && e.dir === dir);
+    const i = deps.findIndex((e) => e.train === tr.id);
+    errs.push(Math.abs(deps[i].headway - v.ahead), Math.abs(deps[i + 1].headway - v.behind));
+  }
+  errs.sort((a, b) => a - b);
+  assert.ok(errs[errs.length >> 1] < 30, `errors ${errs.map(Math.round)}`);
+});
+
+test('manual off in config: the old game, trains leave by themselves', () => {
+  const sim = new Sim(CONFIG, { ...LEVELS[0], config: { ...LEVELS[0].config, depot: { manual: false } } }, { manual: true, yard: 0 });
+  assert.equal(sim.trains.length, CONFIG.trains.count);
+  runToEnd(sim);
+  assert.equal(sim.active().length, CONFIG.trains.count);
+  assert.equal(sim.metrics().stars, 1);
 });

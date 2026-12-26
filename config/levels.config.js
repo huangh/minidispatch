@@ -41,7 +41,7 @@
       id: 1,
       name: 'First trains',
       seed: 5,
-      blurb: 'Early morning. Trains leave the depot one by one; a small hiccup later.',
+      blurb: 'Early morning. You send each train out of the yard; a small hiccup later.',
       startEmpty: true,
       demandRamp: [[0, 0.25], [20 * 60, 0.6], [45 * 60, 1.0]],
       // 1-star limit is loose: where the yard is changes how bad the

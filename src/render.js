@@ -217,11 +217,14 @@
         g.font = (focus ? '700 ' : '500 ') + '14px Jost, system-ui, sans-serif';
         g.fillStyle = focus ? c.you : c.ink; g.textAlign = V ? side : 'center'; g.textBaseline = 'middle';
         g.fillText(st.name, nameAt.x, nameAt.y);
-        // Yard marker on levels that start with every train in the depot.
-        if (sim.level.startEmpty && st.k === sim.yard) {
+        // Yard marker, with the number of trains waiting there: on levels
+        // that start with every train in the depot, or if there is a spare.
+        const parked = sim.trains.filter((tr) => tr.mode === 'depot' && (sim.manual || !tr.spare)).length;
+        if (st.k === sim.yard && (sim.level.startEmpty || parked)) {
+          const yardLabel = '▲ YARD' + (sim.manual ? ' ' + parked : '');
           g.font = '600 10px Jost, system-ui, sans-serif'; g.fillStyle = c.mute;
-          if (V) { g.textAlign = side === 'left' ? 'right' : 'left'; g.fillText('▲ YARD', this.mx(VT.W - 6), nameAt.y); }
-          else g.fillText('▲ YARD', ring.x, 40);
+          if (V) { g.textAlign = side === 'left' ? 'right' : 'left'; g.fillText(yardLabel, this.mx(VT.W - 6), nameAt.y); }
+          else g.fillText(yardLabel, ring.x, 40);
         }
 
         // Ring.
