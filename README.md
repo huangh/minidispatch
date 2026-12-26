@@ -24,9 +24,10 @@ Everything runs client side.
 - **Space** pauses. **1-4** change speed. **H / C / R** are the commands, **Esc** clears.
 - Tap a **station** to see its recent dwells. In **hard mode** crowding is hidden:
   tapping a station asks staff, who report back after a delay.
-- **Goal:** keep every gap between trains under the level's limit (shown above the map).
-  Stars come from your longest gap all shift: under the first limit ★★★, then ★★, then ★.
-  They can only go down. The end screen compares you with doing nothing.
+- **Goal:** save riders time compared with giving no orders on the same shift. Rider time is minutes
+  waiting plus a quarter of the minutes on board. ★ for passing, ★★ and ★★★ for the minutes shown
+  above the map. A gap between trains over the level's limit means no stars. Holds cost riders time
+  first and pay back later, so the stars can come and go during a shift.
 - Select a train and the **Estimated effect** table shows, for its next few stops, the gap
   ahead and behind now and after the order (hold, cascade or express).
 - **Typical riders per train** lists made-up history: on/off per stop for each half hour.
@@ -40,7 +41,8 @@ Everything runs client side.
 | Levels: events (breakdowns, crowd surges), empty start from the depot, demand ramp, per-level config overrides | `config/levels.config.js` |
 | Player commands (labels, keys, hold vs release, same vs cascade) | `commands` in `config/game.config.js` |
 | Yard: fixed station or random (and how often it's at an end) | `depot.yard`, `depot.endChance` in `game.config.js`; `yard` in a level |
-| Star limits (longest gap as a multiple of the timetable headway) | `score.headwayTiers`, per level in `levels.config.js` |
+| Stars: rider time to save for 2 and 3 stars, as a share of the do-nothing shift | `score.savedTiers`, per level in `levels.config.js` |
+| Longest gap allowed (over it: no stars), as a multiple of the timetable headway | `score.gapLimit`, per level in `levels.config.js` |
 | Made-up history (band length, days, noise) and per-level overrides | `history` in `game.config.js`, `history.overrides` in a level |
 | Estimate table (stops shown, assumptions) | `forecast` in `game.config.js` |
 | Colours | CSS variables at the top of `index.html` |
@@ -56,7 +58,7 @@ straight from disk (browsers block loading local JSON files).
 - `tests/sim.test.js`: number checks (`npm test`, no install needed): capacity, every rider accounted for, metrics recount, dwell formula and dwell times, holds, cascade, depot start, staff reports.
 - `tests/ui.test.js`: screen checks (`npm run test:ui`, needs Playwright): plays levels as an iPhone (portrait, landscape) and a desktop, and checks that drawn trains, rider counts, clock, gaps and the info panel match the sim, that the page scrolls on touch, and box select works. Screenshots land in `tests/screens/`.
 - The sim also checks itself every 5 game seconds while you play (bottom of the page says "Self-check: OK").
-- `tools/calibrate.js`: `node tools/calibrate.js` plays every level headless (do nothing vs a simple auto dispatcher) and checks no rider gets lost. Use it after changing tuning values to see whether the star thresholds still make sense.
+- `tools/calibrate.js`: `node tools/calibrate.js` plays every level (and every yard) headless with a few simple plans, shows the rider time each saves and its stars, and checks no rider gets lost. Use it after changing tuning values to see whether the star thresholds still make sense.
 
 ## Data
 

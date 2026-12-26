@@ -294,7 +294,8 @@
     /**
      * @param cfg    MD.CONFIG
      * @param level  one entry of MD.LEVELS
-     * @param opts   { hard: bool, yard: station index }  hard mode only
+     * @param opts   { hard: bool, yard: station index, baseline: result of
+     *               Sim.runDoNothing for the same level and yard }  hard mode only
      *               changes what the player can see, never the physics, so
      *               the baseline is shared. `yard` is the depot station
      *               picked for this game (see Sim.pickYard); without it the
@@ -315,13 +316,14 @@
       this.pendingEvents = this.line.events.slice();
       this.logging = false;   // stays off during warmup
       this.problems = [];     // validity-check failures (should stay empty)
-      // Headway goal: the longest gap between two trains leaving any
-      // platform decides the stars. tiers[i] = the longest gap allowed for
-      // i+1 stars (seconds, from cfg.score.headwayTiers x scheduled headway,
-      // rounded up). The 3-star limit is "the goal".
-      const step = cfg.score.headwayGoalRound;
-      this.tiers = cfg.score.headwayTiers.map((f) => Math.ceil((this.line.H * f) / step) * step);
-      this.goal = this.tiers[this.tiers.length - 1];
+      // Scoring (see cfg.score). `limit` is the pass line for the longest
+      // gap; `longGap` is where gaps are drawn red, well before that.
+      // `baseline` is the do-nothing run of this same shift
+      // (Sim.runDoNothing); without it nothing counts as saved.
+      const sc = cfg.score;
+      this.limit = Math.ceil((this.line.H * sc.gapLimit) / sc.gapLimitRound) * sc.gapLimitRound;
+      this.longGap = this.line.H * cfg.ui.gapBad;
+      this.baseline = opts.baseline || null;
       this.lastDep = this.line.stations.map(() => [null, null]); // last serving departure per platform side
       this.lastDepTr = this.line.stations.map(() => [null, null]); // ...and the train that made it
       this.headways = [];     // scored headways: { t, station, dir, train, hw }
@@ -606,8 +608,10 @@
       }
 
       // 2. Scripted level events (breakdowns, surges).
-      while (this.pendingEvents.length && this.pendingEvents[0].at <= t) {
-        this.startEvent(this.pendingEvents.shift());
+      //    An event with `atStop` waits for a train to reach that spot.
+      for (const e of this.pendingEvents.filter((x) => x.at <= t && (x.atStop === undefined || this.trainPast(x.atStop)))) {
+        this.pendingEvents.splice(this.pendingEvents.indexOf(e), 1);
+        this.startEvent(e);
       }
 
       // 3. Staff reports that are due (hard mode).
@@ -908,7 +912,9 @@
         const toEnd = (o) => (o.s <= SEG ? SEG - o.s : L - o.s); // stops left before turning around
         const ok = (o) => o.mode !== 'depot' && o.mode !== 'layover' && toEnd(o) >= (e.minStopsToEnd ?? 2.5);
         let tr;
-        if (e.train === 'lagging') {
+        if (e.atStop !== undefined) {
+          tr = this.trainPast(e.atStop); // same spot every game, whichever train it is
+        } else if (e.train === 'lagging') {
           // the train with the biggest gap ahead of it, so the stall
           // always stretches a gap that is already long
           const ord = this.order();
@@ -935,6 +941,11 @@
         // It is deliberately not announced on the radio.
         this.emit('surge', { station: e.station, extraRate: e.extraRate, duration: e.duration });
       }
+    }
+
+    /** The train running between loop stop p and the next stop, if any. */
+    trainPast(p) {
+      return this.active().find((tr) => tr.mode === 'run' && Math.floor(tr.s) === p && tr.s - p >= 0.3 && this.t >= tr.stuckUntil);
     }
 
     /** "at Canal" or "between Canal and Dock St", for radio messages. */
@@ -1061,7 +1072,7 @@
      * (or now). Cost is what the score compares.
      */
     metrics() {
-      const t = this.t, sc = this.cfg.score;
+      const t = this.t;
       let n = 0, wait = 0, ride = 0, waitingNow = 0;
       for (let i = 0; i < this.nextRider; i++) {
         const r = this.riders[i];
@@ -1071,6 +1082,7 @@
         wait += (r.tB === null ? t : r.tB) - r.tA;
         if (r.tB !== null) ride += (r.tX === null ? t : r.tX) - r.tB + (r.penalty || 0);
       }
+      const cost = this.weigh(wait, ride);
       return {
         riders: n,
         waitingNow,                                   // everyone not yet on a train
@@ -1078,20 +1090,37 @@
         waitMin: wait / 60,
         rideMin: ride / 60,
         avgWait: n ? wait / n : 0,
-        cost: (wait * sc.waitWeight + ride * sc.rideWeight) / 60,
-        ...this.goalStats(),
+        cost,                                         // rider time: weighted minutes, see cfg.score
+        ...this.scoreStats(cost),
       };
     }
 
+    /** Rider time in minutes from seconds waited and seconds on board. */
+    weigh(wait, ride) {
+      const sc = this.cfg.score;
+      return (wait * sc.waitWeight + ride * sc.rideWeight) / 60;
+    }
+
+    /** Rider time the do-nothing run had used up by time t (interpolated). */
+    baselineAt(t) {
+      return ramp(this.baseline.timeline, t);
+    }
+
     /**
-     * How well the headway goal is kept. Every departure counts as one
-     * headway (time since the previous train left that platform). A
-     * platform that has already waited longer than the goal right now
-     * counts too, so a long gap shows up before the next train finally
-     * arrives. Stars come from the WORST headway so far: under tiers[2]
-     * three stars, under tiers[1] two, under tiers[0] one. So stars can
-     * only go down during a shift.
+     * The result so far: rider time saved against the do-nothing run at
+     * the same moment, the longest gap, and the stars those two are worth.
+     * Stars from saved time can come and go during a shift (a hold costs
+     * riders time now and pays back later); breaking the gap limit is final.
      */
+    scoreStats(cost) {
+      const worst = this.worstGap(), base = this.baseline;
+      const saved = base ? this.baselineAt(this.t) - cost : 0;
+      const targets = base ? this.cfg.score.savedTiers.map((f) => f * base.cost) : []; // minutes to save for 2 and 3 stars
+      const passed = worst <= this.limit + 1e-6;
+      const stars = passed ? 1 + targets.filter((m) => saved >= m).length : 0;
+      return { saved, targets, worstHeadway: worst, limit: this.limit, passed, stars };
+    }
+
     /**
      * Timetable slots between train a and the next train b at platform
      * (k, dir) that had no train because that train was still in the yard
@@ -1129,24 +1158,19 @@
       return n;
     }
 
-    goalStats() {
-      const goal = this.goal;
-      let total = this.headways.length, kept = this.headways.filter((h) => h.hw <= goal + 1e-6).length;
-      let worst = Math.max(0, ...this.headways.map((h) => h.hw));
+    /**
+     * Longest gap of the shift so far, in seconds: between two trains
+     * leaving the same platform, or still open right now, so a long gap
+     * shows up before the next train finally arrives.
+     */
+    worstGap() {
+      let worst = 0;
+      for (const h of this.headways) worst = Math.max(worst, h.hw);
       this.lastDep.forEach((sides, k) => sides.forEach((t0, dir) => {
-        if (t0 === null) return;
-        if ((k === 0 && dir === 1) || (k === this.line.N - 1 && dir === 0)) return; // no service that way
-        const open = this.t - t0 - this.unservedOpen(k, dir, this.lastDepTr[k][dir]) * this.line.H;
-        if (open > goal) { total++; worst = Math.max(worst, open); }
-      }));
-      // also the longest gap still open right now, even if under the goal
-      this.lastDep.forEach((sides, k) => sides.forEach((t0, dir) => {
-        if (t0 === null || (k === 0 && dir === 1) || (k === this.line.N - 1 && dir === 0)) return;
+        if (t0 === null || (k === 0 && dir === 1) || (k === this.line.N - 1 && dir === 0)) return; // no service that way
         worst = Math.max(worst, this.t - t0 - this.unservedOpen(k, dir, this.lastDepTr[k][dir]) * this.line.H);
       }));
-      const share = total ? kept / total : 1;
-      const stars = this.tiers.filter((lim) => worst <= lim + 1e-6).length;
-      return { goal, tiers: this.tiers, headwayCount: total, headwayKept: kept, keptShare: share, worstHeadway: worst, stars };
+      return worst;
     }
 
     // ---------------------------------------------------------------
@@ -1411,7 +1435,7 @@
         config: this.cfg,
         line: { names: this.line.names, runs: this.line.runs, busy: [...this.line.busy], cameras: [...this.line.cameras], cycle: this.line.C, headway: this.line.H },
         metrics: this.metrics(),
-        headwayGoal: this.goal,
+        baseline: this.baseline,
         headways: this.headways.map((h) => ({ ...h, hw: Math.round(h.hw * 10) / 10 })),
         history: this.history,
         dwellFormula: String(this.cfg.dwell.riderSeconds),
@@ -1422,11 +1446,19 @@
       };
     }
 
-    /** Play a level to the end with no commands. Used for the baseline. */
+    /**
+     * Play a level to the end with no commands: the baseline a game is
+     * scored against. Returns the final metrics plus `timeline`,
+     * [[t, rider time so far], ...], for comparing in the middle of a shift.
+     */
     static runDoNothing(cfg, level, opts = {}) {
       const s = new Sim(cfg, level, { yard: opts.yard });
-      s.advance(cfg.shift.length - s.t);
-      return s.metrics();
+      const every = s.cfg.score.baselineEvery, timeline = [[s.t, s.metrics().cost]];
+      while (!s.done) {
+        s.advance(Math.min(every, s.cfg.shift.length - s.t));
+        timeline.push([s.t, s.metrics().cost]);
+      }
+      return { ...s.metrics(), timeline };
     }
   }
 

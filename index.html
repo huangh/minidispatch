@@ -15,7 +15,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>minidispatch</title>
-<meta name="claude:search" content="A small browser game where you dispatch trains on one subway line. Trains run back and forth between stations, riders pile up as dots, and when a train breaks down you tap or box-select trains and hold them at stations to even out the gaps. Flat transit-map look with a red line, headway brackets and a radio log. Scored with stars against doing nothing.">
+<meta name="claude:search" content="A small browser game where you dispatch trains on one subway line. Trains run back and forth between stations, riders pile up as dots, and when a train breaks down you tap or box-select trains and hold them at stations to even out the gaps. Flat transit-map look with a red line, headway brackets and a radio log. Stars come from the rider time you save compared with giving no orders.">
 <style>
   /* Colours are CSS variables so the canvas renderer can read them too.
      Keep them as #rrggbb: render.js adds transparency to some of them. */
@@ -108,9 +108,9 @@
 
   /* Start and end screens */
   .overlay { position: fixed; inset: 0; background: color-mix(in srgb, var(--bg) 88%, transparent); display: none;
-             align-items: center; justify-content: center; padding: 16px; z-index: 10; overflow: auto; }
+             align-items: flex-start; justify-content: center; padding: 16px; z-index: 10; overflow: auto; }
   .overlay.show { display: flex; }
-  .panel { background: var(--card); border-radius: 18px; padding: 22px; max-width: 620px; width: 100%;
+  .panel { background: var(--card); border-radius: 18px; padding: 22px; max-width: 620px; width: 100%; margin: auto; /* centred, but a tall panel still scrolls from its top */
            box-shadow: 0 10px 40px rgba(0,0,0,.15), 0 0 0 1px var(--rule) inset; }
   .panel h2 { margin: 0 0 6px; font-size: 26px; }
   .panel ul { padding-left: 20px; margin: 8px 0 14px; }
@@ -128,6 +128,7 @@
   #tip { position: fixed; z-index: 20; max-width: 320px; background: var(--ink); color: var(--bg); font-size: 13px; line-height: 1.4;
          padding: 8px 10px; border-radius: 8px; pointer-events: none; }
   ul.why { margin: 6px 0 10px; padding-left: 18px; color: var(--mute); font-size: 13px; }
+  #kGap.over { color: var(--bad); }
   #goal { margin: 8px 0 0; font-size: 14px; color: var(--mute); } #goal b { color: var(--ink); }
   .kstars { font-size: 15px; color: var(--late); letter-spacing: 1px; } .kstars .off { color: var(--rule); }
   #est { margin: 0 0 12px; } #est h2 { font-size: 16px; margin: 0 0 6px; }
@@ -159,7 +160,8 @@
       <div class="kpi"><small>Clock</small><b id="kClock">07:30:00</b></div>
       <div class="kpi"><small>Shift left</small><b id="kLeft">45:00</b></div>
       <div class="kpi"><small>Avg wait</small><b id="kWait">0:00</b></div>
-      <div class="kpi" title="Longest time between two trains leaving the same platform this shift. It sets your stars."><small>Longest gap</small><b id="kGap">0:00</b></div>
+      <div class="kpi" title="Rider time saved so far, compared with giving no orders. It sets your stars. Rider time = minutes waiting plus a quarter of the minutes on board."><small>Rider time saved</small><b id="kSaved">0 min</b></div>
+      <div class="kpi" title="Longest time between two trains leaving the same platform this shift. Over the limit, the shift earns no stars."><small>Longest gap</small><b id="kGap">0:00</b></div>
       <div class="kpi" title="Riders on all platforms: the sum of the numbers by the dots on the map"><small>On platforms</small><b id="kRiders">0</b></div>
     </div>
   </header>
@@ -208,9 +210,9 @@
     <h2>minidispatch</h2>
     <p class="muted" style="margin:0">You run one subway line for a 45 minute shift. Start with level 1.</p>
     <ul>
-      <li>Something will go wrong. Trains then bunch up and riders wait.</li>
-      <li>Select trains and <b>hold</b> them at stations to spread them out again.</li>
-      <li>Goal: keep every gap between trains short. Your longest gap of the shift sets the stars (1 to 3).</li>
+      <li>Something will go wrong, and trains bunch up. <b>Hold</b> trains or run them <b>express</b> to spread them out.</li>
+      <li>Goal: <b>save riders time</b> compared with giving no orders. Waiting counts in full, time on board a quarter.</li>
+      <li>A hold costs its riders time now and pays back later. One gap over the limit loses all stars.</li>
     </ul>
     <div class="levels" id="levels"></div>
     <label class="chk"><input type="checkbox" id="hardChk"> Hard mode: crowding is hidden; tap a station to ask staff</label>
