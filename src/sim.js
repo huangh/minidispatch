@@ -693,7 +693,11 @@
         if (adv <= 0) return; // waiting at a signal (too close to the train ahead)
         const d = this.distOf(tr.s) + adv;
         const cum = this.line.cum;
-        if (d >= cum[nextStop] - 1e-9) {
+        // Count as arrived from a hair (a millionth of a second) before the
+        // stop. This must be looser than the rounding in `base` above, or a
+        // train could land in between, be taken for already past the stop,
+        // and run through it (even through the end of the line).
+        if (d >= cum[nextStop] - 1e-6) {
           tr.s = nextStop % L;
           this.arrive(tr);
         } else {

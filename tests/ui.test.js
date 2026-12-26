@@ -13,6 +13,9 @@
  *   - clock, "waiting now" and the info panel agree with the sim
  *   - the map has its own tinted background; touch screens can scroll the
  *     page over it, and only draw a box after "Box select"
+ *   - the estimate table fits an upright phone without scrolling sideways
+ *   - the frame rate and speed don't change the result: playing with no
+ *     orders always ends exactly like the do-nothing run
  *   - no script errors, sim self-checks stay clean, nothing widens the page
  * Screenshots go to tests/screens/ so a person can look them over.
  */
@@ -171,6 +174,10 @@ async function run(name, ctxOpts, touch) {
   }, id);
   check(!est.hidden, `[${name}] estimate table hidden with a train selected`);
   check(est.want === null || est.text.includes(est.want), `[${name}] estimate table missing "${est.want}"`);
+  if (ctxOpts.viewport.width < ctxOpts.viewport.height) {
+    const wide = await page.evaluate(() => Math.max(...[...document.querySelectorAll('#est .scroll')].map((s) => s.scrollWidth - s.clientWidth)));
+    check(wide <= 0, `[${name}] estimate table is ${wide} px wider than its card`);
+  }
   // History table shows the sim's numbers for the current half hour.
   const hist = await page.evaluate(() => {
     const sim = MD.game.ui.sim, b = sim.history.bands[Math.min(sim.history.bands.length - 1, Math.floor(sim.t / sim.history.bandSeconds))];
@@ -347,7 +354,38 @@ async function rotation() {
   await browser.close();
 }
 
+/**
+ * Play whole shifts through the real frame loop with a fake clock, at
+ * different frame rates and speeds. With no orders given, the result must
+ * be exactly the do-nothing run that the end screen compares you with.
+ */
+async function pacing() {
+  const browser = await chromium.launch();
+  const page = await browser.newPage();
+  await page.addInitScript(() => {
+    let now = 0, next = null;
+    performance.now = () => now;
+    window.requestAnimationFrame = (f) => { next = f; return 1; };
+    window.runFrame = (ms) => { now += ms; const f = next; next = null; f(now); };
+  });
+  await page.goto(FILE);
+  // level index, frames a second, index into CONFIG.ui.speeds
+  for (const [lv, fps, speed] of [[0, 60, 1], [1, 60, 3], [2, 60, 1], [2, 144, 2], [3, 50, 2]]) {
+    const r = await page.evaluate(([lv, fps, speed]) => {
+      const { ui, renderer, newGame } = MD.game;
+      newGame(MD.LEVELS[lv], false);
+      ui.speedIdx = speed;
+      renderer.draw = () => {}; // drawing doesn't matter here and is slow
+      for (let i = 0; i < 1e6 && !ui.ended; i++) { ui.paused = false; window.runFrame(1000 / fps); }
+      return { ended: ui.ended, you: JSON.stringify(ui.sim.metrics()), base: JSON.stringify(ui.baseline), gap: ui.sim.metrics().worstHeadway, baseGap: ui.baseline.worstHeadway };
+    }, [lv, fps, speed]);
+    check(r.ended && r.you === r.base, `[pacing] level ${lv + 1} at ${fps} fps, speed ${speed + 1}: no orders gave a ${r.gap} s longest gap, the do-nothing run ${r.baseGap} s`);
+  }
+  await browser.close();
+}
+
 (async () => {
+  await pacing();
   await rotation();
   await run('iphone-portrait', devices['iPhone 13'], true);
   await run('iphone-landscape', devices['iPhone 13 landscape'], true);
