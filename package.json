@@ -1,0 +1,11 @@
+{
+  "name": "minidispatch",
+  "private": true,
+  "description": "One-line subway dispatcher game. Open index.html to play; npm is only for tests.",
+  "scripts": {
+    "test": "node --test tests/sim.test.js",
+    "test:ui": "node tests/ui.test.js",
+    "test:all": "node --test tests/sim.test.js && node tests/ui.test.js",
+    "calibrate": "node tools/calibrate.js"
+  }
+}
