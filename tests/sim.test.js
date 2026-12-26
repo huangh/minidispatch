@@ -92,7 +92,9 @@ test('same level twice gives identical results; baseline equals a run with no co
   const a = runToEnd(new Sim(CONFIG, LEVELS[0], {})).metrics();
   const b = runToEnd(new Sim(CONFIG, LEVELS[0], {})).metrics();
   assert.deepEqual(a, b);
-  assert.deepEqual(Sim.runDoNothing(CONFIG, LEVELS[0]), a);
+  const { timeline, ...base } = Sim.runDoNothing(CONFIG, LEVELS[0]);
+  assert.deepEqual(base, a);
+  assert.equal(timeline[timeline.length - 1][1], a.cost);
 });
 
 // ---------------------------------------------------------------------
@@ -230,7 +232,7 @@ test('yard: every station works as the yard; middle yards send trains both ways;
     // with no incident, no scored gap should be much over the timetable headway
     const worst = Math.max(...sim.headways.map((h) => h.hw));
     assert.ok(worst < sim.line.H * 1.5, `yard ${y}: worst scored gap ${worst} vs headway ${sim.line.H}`);
-    assert.ok(sim.metrics().stars === 3, `yard ${y}: a calm day earns 3 stars`);
+    assert.ok(sim.metrics().passed, `yard ${y}: a calm day keeps the gap limit`);
   }
 });
 
@@ -247,9 +249,58 @@ test('express does not hide gaps: the scored longest gap matches the departure l
   }
 });
 
-test('level 1: doing nothing earns exactly 1 star wherever the yard is', () => {
-  const level = LEVELS.find((l) => l.startEmpty);
-  for (let y = 0; y < cfgFor(level).line.stations; y++) assert.equal(Sim.runDoNothing(CONFIG, level, { yard: y }).stars, 1, `yard ${y}`);
+/**
+ * Play a level with the same reaction to every breakdown: 20 s in, express
+ * the stalled train past `skip` stops and hold the next `trains` trains
+ * ahead of it for `hold` seconds.
+ */
+function playPlan(level, { yard, skip = 0, hold = 0, trains = 0 }) {
+  const sim = new Sim(CONFIG, level, { yard, baseline: Sim.runDoNothing(CONFIG, level, { yard }) });
+  const seen = new Set();
+  return runToEnd(sim, (s) => {
+    for (const tr of s.trains) {
+      if (!tr.incident || seen.has(tr.incident) || s.t < tr.incident.start + 20) continue;
+      seen.add(tr.incident);
+      if (skip) s.expressTrain(tr, skip);
+      const ord = s.order();
+      for (let i = 0, a = tr; i < trains; i++) { a = s.leader(a, ord); s.holdTrain(a, hold); }
+    }
+  }).metrics();
+}
+
+/** Every shift a player can get: each yard on depot levels, else just the level. */
+const SHIFTS = LEVELS.flatMap((level) => level.startEmpty ? Array.from({ length: cfgFor(level).line.stations }, (_, yard) => ({ level, yard })) : [{ level }]);
+
+test('doing nothing earns exactly 1 star on every level and yard', () => {
+  for (const { level, yard } of SHIFTS) assert.equal(Sim.runDoNothing(CONFIG, level, { yard }).stars, 1, `level ${level.id} yard ${yard}`);
+});
+
+test('every level and yard has a two-order plan that earns 3 stars', () => {
+  for (const { level, yard } of SHIFTS) {
+    const best = [2, 3].flatMap((skip) => [90, 150].map((hold) => playPlan(level, { yard, skip, hold, trains: 1 }).stars));
+    assert.equal(Math.max(...best), 3, `level ${level.id} yard ${yard}`);
+  }
+});
+
+test('a plan that evens the gaps but makes riders wait longer gets no star for it', () => {
+  // The design review's example: on level 4, holding the next 3 trains for
+  // 2 minutes shortened the longest gap (3 stars before) but cost riders time.
+  const level = LEVELS.find((l) => l.id === 4), base = Sim.runDoNothing(CONFIG, level);
+  const m = playPlan(level, { hold: 120, trains: 3 });
+  assert.ok(m.worstHeadway < base.worstHeadway, 'the longest gap does get shorter');
+  assert.ok(m.avgWait > base.avgWait && m.saved < 0, 'riders lose time');
+  assert.equal(m.stars, 1);
+});
+
+test('breakdown at a fixed spot: level 1 stalls between the same two stations from every yard', () => {
+  const where = new Set(SHIFTS.filter((s) => s.level.startEmpty).map(({ level, yard }) => {
+    const sim = runToEnd(new Sim(CONFIG, level, { yard }));
+    const inc = sim.log.filter((e) => e.type === 'incident');
+    assert.equal(inc.length, 1);
+    assert.ok(inc[0].t >= level.events[0].at && inc[0].t < level.events[0].at + sim.line.H * 2, `yard ${yard}: stalled at ${inc[0].t}`);
+    return inc[0].where;
+  }));
+  assert.equal(where.size, 1, [...where].join(' / '));
 });
 
 test('yard: fixed by level or config, otherwise random (mostly the ends)', () => {
@@ -402,13 +453,32 @@ test('a train never leaves the end of the line with room while riders are left o
   }
 });
 
-test('headway goal: stars follow the longest gap, and the recorded headways are real', () => {
+test('stars: rider time saved against doing nothing, with the gap limit as the pass line', () => {
+  const level = LEVELS[1], base = Sim.runDoNothing(CONFIG, level);
+  const sim = runToEnd(new Sim(CONFIG, level, { baseline: base }));
+  let m = sim.metrics();
+  assert.ok(Math.abs(m.saved) < 1e-9, 'no orders, nothing saved');
+  assert.deepEqual(m.targets, sim.cfg.score.savedTiers.map((f) => f * base.cost));
+  assert.ok(m.targets[0] > 0 && m.targets[1] > m.targets[0]);
+  // each threshold, just under and just reached
+  const starsAt = (saved) => sim.scoreStats(base.cost - saved).stars;
+  assert.deepEqual([-50, 0, m.targets[0] - 0.1, m.targets[0] + 0.1, m.targets[1] - 0.1, m.targets[1] + 0.1].map(starsAt), [1, 1, 1, 2, 2, 3]);
+  // over the gap limit: nothing, whatever was saved
+  sim.limit = m.worstHeadway - 1;
+  assert.equal(starsAt(m.targets[1] * 2), 0);
+});
+
+test('live comparison: with no orders nothing is saved at any moment of the shift', () => {
+  const level = LEVELS[3], sim = new Sim(CONFIG, level, { baseline: Sim.runDoNothing(CONFIG, level) });
+  for (let t = 60; t < sim.cfg.shift.length; t += 333) {
+    sim.advance(t - sim.t);
+    assert.ok(Math.abs(sim.metrics().saved) < 1, `saved ${sim.metrics().saved} at t=${sim.t}`);
+  }
+});
+
+test('the recorded headways are real', () => {
   const sim = runToEnd(new Sim(CONFIG, LEVELS[0], {}));
   const m = sim.metrics();
-  assert.equal(m.tiers.length, 3);
-  assert.ok(m.tiers[0] > m.tiers[1] && m.tiers[1] > m.tiers[2], 'more stars need shorter gaps');
-  assert.equal(m.goal, m.tiers[2]);
-  assert.equal(m.stars, m.tiers.filter((x) => m.worstHeadway <= x).length);
   // each recorded headway equals the time between consecutive departures at that platform
   const deps = sim.log.filter((e) => e.type === 'depart');
   for (const h of sim.headways.slice(0, 60)) {
@@ -417,10 +487,6 @@ test('headway goal: stars follow the longest gap, and the recorded headways are 
     if (prev) assert.ok(Math.abs(h.hw - (h.t - prev.t)) < 0.01, `headway ${h.hw} vs ${h.t - prev.t}`);
   }
   assert.ok(m.worstHeadway >= Math.max(...sim.headways.map((h) => h.hw)) - 1e-6);
-});
-
-test('doing nothing on level 1 earns at most one star (the goal needs some dispatching)', () => {
-  assert.ok(Sim.runDoNothing(CONFIG, LEVELS[0]).stars <= 1);
 });
 
 test('history: typical boardings match what actually happens on an ordinary run (within 35%)', () => {

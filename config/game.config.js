@@ -44,7 +44,7 @@
     trains: {
       count: 7,          // trains in service
       capacity: 80,      // riders a train can carry (never exceeded; the sim checks)
-      minGapSeconds: 32, // closest a train may follow the one ahead, in seconds of running (signals); also keeps trains apart on the map
+      minGapSeconds: 33, // closest a train may follow the one ahead, in seconds of running (signals); also keeps trains apart on the map
     },
     depot: {
       firstDeparture: 60, // on depot levels, train 1 leaves the west terminal this long after the shift starts (s)
@@ -160,21 +160,28 @@
     },
 
     // ------------------------------------------------------------------
-    // Scoring. Cost = wait minutes x waitWeight + on-board minutes x rideWeight,
-    // counted for riders who arrive during the shift. Stars compare your cost
-    // with the same level played with no commands at all.
+    // Scoring. Every rider who arrives during the shift adds
+    //   minutes waiting x waitWeight + minutes on board x rideWeight
+    // to your "rider time". It is compared with the same shift (same yard,
+    // same riders) played with no orders at all: the difference is the
+    // rider time you SAVED.
+    //
+    //   pass line  no gap between trains may exceed gapLimit x the
+    //              timetable headway. Over it: no stars, whatever you saved.
+    //   1 star     you passed
+    //   2 stars    passed, and saved savedTiers[0] of the do-nothing rider time
+    //   3 stars    passed, and saved savedTiers[1] of it
+    //
+    // Levels set their own limits, because how much can be saved depends on
+    // what goes wrong. `node tools/calibrate.js` shows what is reachable.
     // ------------------------------------------------------------------
     score: {
       waitWeight: 1.0,
-      rideWeight: 0.25,          // holding a full train costs its riders time too
-      // THE GOAL: keep the longest headway (time between two trains leaving
-      // the same platform) short. The worst headway of the shift decides
-      // the stars: it must stay under headwayTiers[0] x the scheduled
-      // headway for 1 star, [1] for 2 stars, [2] for 3 stars (rounded up to
-      // headwayGoalRound seconds). Levels can override the tiers.
-      headwayTiers: [2.2, 1.8, 1.65],
-      headwayGoalRound: 15,
-      stars: [0.02, 0.05, 0.10], // (old rider-minutes stars, kept for reference in the run log)
+      rideWeight: 0.25,         // holding a full train costs its riders time too
+      gapLimit: 3.0,            // x timetable headway
+      gapLimitRound: 15,        // the limit is rounded up to this many seconds
+      savedTiers: [0.02, 0.05], // fraction of the do-nothing rider time
+      baselineEvery: 5,         // the do-nothing run is sampled this often (s) for the live comparison
     },
 
     // ------------------------------------------------------------------
@@ -210,7 +217,7 @@
       dotsPerRider: 2,          // one queue dot on the map = this many riders
       maxDots: 24,              // dots drawn per platform before the rest is just a number
       gapWarn: 1.2,             // headway bracket turns amber above this x scheduled headway
-      // brackets turn red above the level's 3-star headway goal
+      gapBad: 2,                // red above this x scheduled headway, on the map and in the estimate table
       gapTight: 0.5,            // amber when trains are closer than this x headway
       lateWarn: 60,             // amber outline when a train is this many seconds off schedule
     },

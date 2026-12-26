@@ -341,7 +341,7 @@
       for (const { tr, lead, gap } of sim.gapPairs()) {
         const a = this.trainXY(sim, tr.s, sim.atTerminal(tr)), b = this.trainXY(sim, lead.s, sim.atTerminal(lead));
         if (a.dir !== b.dir) continue; // pair spans a terminal: skip
-        const col = gap > sim.goal ? c.bad : gap > Hs * u.gapWarn || gap < Hs * u.gapTight ? c.late : c.ok;
+        const col = gap > sim.longGap ? c.bad : gap > Hs * u.gapWarn || gap < Hs * u.gapTight ? c.late : c.ok;
         const sgn = a.dir === 0 ? -1 : 1, off = sgn * this.L.bracket, tick = -sgn * 5; // ticks point at the line
         const p1 = this.P(a.a, off + tick), p2 = this.P(a.a, off), p3 = this.P(b.a, off), p4 = this.P(b.a, off + tick);
         g.strokeStyle = col; g.lineWidth = 1.5;

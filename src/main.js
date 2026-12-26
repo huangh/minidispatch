@@ -7,7 +7,7 @@
  *   start screen -> newGame(level, hard) -> loop() every animation frame
  *     -> advance the sim by (real seconds x speed) in fixed ticks
  *     -> renderer.draw() + panel updates
- *   when the shift ends -> end screen with stars vs the do-nothing run
+ *   when the shift ends -> end screen: rider time saved vs the do-nothing run
  */
 (function () {
   const { CONFIG, LEVELS, Sim, Renderer } = MD;
@@ -67,10 +67,10 @@
     // Yard for this game: the level's or config's if set, otherwise a
     // fresh random pick each game (usually an end, sometimes the middle).
     const yard = Sim.pickYard(CONFIG, level, Math.random);
-    ui.sim = new Sim(CONFIG, level, { hard, yard });
     // The baseline is the exact same level (same yard), played with no
     // commands. It is cheap (well under a second) because the sim has no drawing.
     ui.baseline = Sim.runDoNothing(CONFIG, level, { yard });
+    ui.sim = new Sim(CONFIG, level, { hard, yard, baseline: ui.baseline });
     ui.selected.clear();
     ui.focus = null;
     ui.histBand = null;
@@ -90,24 +90,28 @@
     ui.ended = true;
     setPaused(true);
     const you = ui.sim.metrics(), base = ui.baseline;
-    // Stars come from the headway goal: the longest gap of the shift.
     $('stars').innerHTML = starsHtml(you.stars);
     const row = (label, a, b) => '<div>' + label + '</div><div><b>' + a + '</b></div><div>' + b + '</div>';
-    const pct = (x) => Math.round(x * 100) + '%';
+    const w = ui.sim.cfg.score.rideWeight, min = (v) => Math.round(v) + ' min', ride = you.rideMin * w, baseRide = base.rideMin * w;
     $('cmp').innerHTML =
       '<div class="h"></div><div class="h">You</div><div class="h">Doing nothing</div>' +
-      row('Longest gap between trains', fmt(you.worstHeadway), fmt(base.worstHeadway)) +
-      row('Stars', starsText(you.stars), starsText(base.stars)) +
-      row('Gaps under ' + fmt(you.goal), pct(you.keptShare), pct(base.keptShare)) +
+      row('Rider time (min)', Math.round(you.cost), Math.round(base.cost)) +
+      row('· waiting', Math.round(you.waitMin), Math.round(base.waitMin)) +
+      row('· on board (x' + w + ')', Math.round(ride), Math.round(baseRide)) +
       row('Average wait', fmt(you.avgWait), fmt(base.avgWait)) +
-      row('Rider minutes waiting', Math.round(you.waitMin), Math.round(base.waitMin)) +
-      row('Rider minutes on board', Math.round(you.rideMin), Math.round(base.rideMin));
-    const t = you.tiers;
-    const next = you.stars < 3 ? 'For ' + starsText(you.stars + 1) + ' keep every gap under ' + fmt(t[you.stars]) + '.' : 'Every gap stayed under the goal.';
-    $('endNote').textContent = 'Your longest gap was ' + fmt(you.worstHeadway) + '. ' + next;
+      row('Longest gap', fmt(you.worstHeadway), fmt(base.worstHeadway)) +
+      row('Stars', starsText(you.stars), starsText(base.stars));
+    const did = you.saved >= 0.5 ? 'You saved riders ' + min(you.saved) + '.' : you.saved <= -0.5 ? 'Your orders cost riders ' + min(-you.saved) + '.' : 'You saved riders no time.';
+    const next = !you.passed ? ' But a gap of ' + fmt(you.worstHeadway) + ' broke the ' + fmt(you.limit) + ' limit, so no stars.'
+      : you.stars < 3 ? ' ' + starsText(you.stars + 1) + ' needs ' + minutesUp(you.targets[you.stars - 1]) + ' saved.' : '';
+    $('endNote').textContent = did + next;
     $('end').classList.add('show');
   }
 
+  /** Star target in whole minutes, rounded up so reaching the number shown always earns the star. */
+  const minutesUp = (m) => Math.ceil(m) + ' min';
+  /** Rider time saved so far, with its sign, rounded down for the same reason. */
+  const savedText = (m) => { const v = Math.floor(m + 1e-6); return (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v) + ' min'; };
   const starsText = (n) => (n ? '★'.repeat(n) : 'none');
   const starsHtml = (n) => [0, 1, 2].map((i) => (i < n ? '★' : '<span class="off">★</span>')).join('');
 
@@ -165,15 +169,16 @@
 
   function updateKpis() {
     const sim = ui.sim, m = sim.metrics();
-    const ord = sim.order();
     $('kClock').textContent = clock(sim.t);
     $('kLeft').textContent = fmt(sim.cfg.shift.length - sim.t);
     $('kWait').textContent = fmt(m.avgWait);
-    // A gap only means something once two trains are out.
-    // Goal: longest gap between trains so far, and the stars it still allows.
-    $('kGap').innerHTML = fmt(m.worstHeadway) + ' <span class="kstars">' + starsHtml(m.stars) + '</span>';
-    $('goal').innerHTML = 'Goal: keep every gap between trains under <b>' + fmt(m.tiers[2]) + '</b> for ★★★ (' + fmt(m.tiers[1]) + ' ★★, ' + fmt(m.tiers[0]) + ' ★). ' +
-      'Stars can only go down, so watch the red brackets.';
+    $('kSaved').innerHTML = savedText(m.saved) + ' <span class="kstars">' + starsHtml(m.stars) + '</span>';
+    $('kGap').textContent = fmt(m.worstHeadway);
+    $('kGap').classList.toggle('over', !m.passed);
+    const goalText = m.passed
+      ? 'Save riders <b>' + minutesUp(m.targets[0]) + '</b> for ★★, <b>' + minutesUp(m.targets[1]) + '</b> for ★★★. A gap over <b>' + fmt(m.limit) + '</b> loses all stars.'
+      : 'A gap went over the <b>' + fmt(m.limit) + '</b> limit, so this shift earns no stars.';
+    if ($('goal').dataset.html !== goalText) { $('goal').innerHTML = goalText; $('goal').dataset.html = goalText; }
     renderHistory();
     renderEstimate();
     $('kRiders').textContent = ui.hard ? '?' : m.onPlatforms; // same riders as the dots on the map
@@ -222,11 +227,11 @@
     const cmd = (ui.previewCmd && choices.includes(ui.previewCmd) && ui.previewCmd) || choices.find((c) => c.id === ui.estCmdId) || choices[0];
     const plan = sim.planCommand(cmd, [...ui.selected], paramFor(cmd));
     const f = sim.forecast(cmd.type, plan);
-    const goal = sim.goal;
+    const long = sim.longGap;
     const g = (v) => (v === null || v === undefined ? '–' : fmt(v));
     const cell = (now, after, skipped) => {
       if (skipped) return '<td class="muted">skipped</td>';
-      const cls = after !== null && after > goal ? 'bad' : now !== null && after !== null && now > goal && after <= goal ? 'good' : '';
+      const cls = after !== null && after > long ? 'bad' : now !== null && after !== null && now > long && after <= long ? 'good' : '';
       return '<td class="' + cls + '">' + g(now) + ' → ' + g(after) + '</td>';
     };
     const label = (p) => (cmd.type === 'express' ? 'skip ' + p.amount : '+' + fmt(p.amount));
@@ -241,7 +246,7 @@
           cell(r.aheadNow, r.aheadAfter, r.skippedAfter) + cell(r.behindNow, r.behindAfter, false) + '</tr>').join('') + '</table></div>';
     }
     if (f.length > 3) html += '<p class="muted">…and ' + (f.length - 3) + ' more trains.</p>';
-    html += '<p class="note">Each gap reads "now → after this order". Gap = time between two trains leaving that stop. Red: over the ' + fmt(goal) + ' goal. Green: brought back under it. ' +
+    html += '<p class="note">Each gap reads "now → after this order". Gap = time between two trains leaving that stop. Red: over ' + fmt(long) + ', where riders pile up. Green: brought back under it. ' +
       'Estimated from history and the platforms you can see; breakdowns and signals can change it.</p>';
     if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
   }
@@ -670,7 +675,7 @@
   // ===================================================================
   buildLevelList();
   if (window.top !== window) { $('download').textContent = 'Copy run log (JSON)'; $('download2').textContent = 'Copy run log'; }
-  ui.sim = new Sim(CONFIG, LEVELS[0], {});
+  ui.sim = new Sim(CONFIG, LEVELS[0], { baseline: Sim.runDoNothing(CONFIG, LEVELS[0]) });
   buildCommandBar();
   $('start').classList.add('show');
   requestAnimationFrame(loop);

@@ -50,7 +50,9 @@ async function compare(page, label) {
       hard: sim.hard,
       worstGapText: document.getElementById('kGap').textContent,
       worstGapWant: fmt(sim.metrics().worstHeadway),
-      starsShown: document.querySelectorAll('#kGap .kstars').length ? document.querySelector('#kGap .kstars').innerHTML.split('class="off"').length - 1 : -1,
+      savedText: document.getElementById('kSaved').textContent,
+      savedWant: sim.metrics().saved,
+      starsShown: document.querySelectorAll('#kSaved .kstars').length ? document.querySelector('#kSaved .kstars').innerHTML.split('class="off"').length - 1 : -1,
       starsWant: 3 - sim.metrics().stars,
       maxGap: Math.max(0, ...sim.gapPairs().map((p) => p.gap)), headway: sim.line.H,
       infoText: document.getElementById('info').textContent, focus: ui.focus,
@@ -94,7 +96,8 @@ async function compare(page, label) {
   // header
   check(r.clockText === r.clockWant, `${tag} clock shows ${r.clockText}, want ${r.clockWant}`);
   if (!r.hard) check(r.waitingText === String(r.waitingWant), `${tag} waiting shows ${r.waitingText}, want ${r.waitingWant}`);
-  check(r.worstGapText.startsWith(r.worstGapWant + ' '), `${tag} longest gap shows ${r.worstGapText}, want ${r.worstGapWant}`);
+  check(r.worstGapText === r.worstGapWant, `${tag} longest gap shows ${r.worstGapText}, want ${r.worstGapWant}`);
+  check(parseInt(r.savedText.replace('−', '-'), 10) === Math.floor(r.savedWant + 1e-6), `${tag} rider time saved shows ${r.savedText}, want ${r.savedWant}`);
   check(r.starsShown === r.starsWant, `${tag} shows ${3 - r.starsShown} stars, sim says ${3 - r.starsWant}`);
   check(r.maxGap < r.headway * 4, `${tag} implausible gap ${Math.round(r.maxGap)} s (headway ${Math.round(r.headway)} s)`);
   if (!r.focus) check(r.infoText.startsWith('Tap a train'), `${tag} info panel shows stale content with nothing selected`);
@@ -179,8 +182,8 @@ async function run(name, ctxOpts, touch) {
   });
   check(JSON.stringify(hist.shown) === JSON.stringify(hist.want), `[${name}] history row shows ${hist.shown}, sim has ${hist.want}`);
   const goalText = await page.evaluate(() => document.getElementById('goal').textContent);
-  const tiers = await page.evaluate(() => MD.game.ui.sim.tiers.map(MD.util.fmt));
-  check(tiers.every((t) => goalText.includes(t)), `[${name}] goal line "${goalText}" should list ${tiers}`);
+  const goalWant = await page.evaluate(() => { const m = MD.game.ui.sim.metrics(); return m.passed ? [...m.targets.map((x) => Math.ceil(x) + ' min'), MD.util.fmt(m.limit)] : [MD.util.fmt(m.limit)]; });
+  check(goalWant.every((t) => goalText.includes(t)), `[${name}] goal line "${goalText}" should list ${goalWant}`);
   await page.screenshot({ path: `${OUT}/${name}-2-selected.png`, fullPage: true });
 
   // Tapping another train selects only that one (no piling up).
@@ -203,7 +206,13 @@ async function run(name, ctxOpts, touch) {
   check(await page.evaluate(() => MD.game.ui.selected.size === 0), `[${name}] selection should clear after an order`);
 
   // Express: select one train, 2 stops, only it gets it.
-  const ex = await page.evaluate(() => MD.game.ui.sim.active().find((t) => t.mode === 'run' && (t.s % 7) < 4 && !t.pendingHold && !t.holdTotal).id);
+  // The yard is random, so there may be no suitable train right now: let the game run until there is.
+  const ex = await page.evaluate(() => {
+    const s = MD.game.ui.sim, find = () => s.active().find((t) => t.mode === 'run' && (t.s % 7) < 4 && !t.pendingHold && !t.holdTotal);
+    while (!find()) s.advance(1);
+    return find().id;
+  });
+  await jumpTo(page, await page.evaluate(() => MD.game.ui.sim.t));
   await tapTrain(page, ex, touch);
   await page.click('button[data-skip="1"]');
   const before2 = await snap();
