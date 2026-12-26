@@ -50,13 +50,16 @@
   .chip { background: var(--card); border-radius: 12px; padding: 2px 10px; box-shadow: 0 0 0 1px var(--rule) inset; white-space: nowrap; }
   #checks { font-size: 12px; } #checks.bad { color: var(--bad); font-weight: 700; }
   #mapWrap { margin: 10px 0 4px; }
-  #rotate { display: none; color: var(--mute); font-size: 13px; margin: 0; }
-  /* Phones in portrait: keep the map at a playable size and let it scroll
-     sideways. Taps select; "Box select" draws a box. */
+  .setting { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0; font-size: 14px; }
+  .setting button { min-height: 34px; }
+  /* Phones in portrait: the map turns vertical (render.js draws it; the
+     canvas height is set from the layout). The order bar sticks to the
+     bottom of the screen while trains are selected, so you can give an
+     order without scrolling away from the map. */
   @media (max-width: 700px) and (orientation: portrait) {
-    #mapWrap { overflow-x: auto; margin-inline: -16px; padding-inline: 8px; }
-    #map { width: 760px; max-width: none; }
-    #rotate { display: block; }
+    #mapWrap { margin-inline: -8px; }
+    #cmd.active { position: sticky; bottom: 6px; z-index: 5; box-shadow: 0 0 0 2px var(--you) inset, 0 6px 24px rgba(0,0,0,.18); }
+    #cmd.active .hint { display: none; }
   }
   .touch kbd { display: none; }
   @media (max-width: 700px) {
@@ -163,7 +166,6 @@
 
   <p id="goal"></p>
   <div id="mapWrap"><canvas id="map" aria-label="Line map with trains, stations and waiting riders"></canvas></div>
-  <p id="rotate">Swipe the map sideways, or turn your phone for the whole line.</p>
   <div id="depot" hidden></div>
 
   <!-- Command bar: rebuilt from CONFIG.commands whenever the selection changes -->
@@ -208,10 +210,12 @@
     <ul>
       <li>Something will go wrong. Trains then bunch up and riders wait.</li>
       <li>Select trains and <b>hold</b> them at stations to spread them out again.</li>
-      <li>Holding costs the riders on board time too. Fewer total rider minutes = more stars.</li>
+      <li>Goal: keep every gap between trains short. Your longest gap of the shift sets the stars (1 to 3).</li>
     </ul>
     <div class="levels" id="levels"></div>
     <label class="chk"><input type="checkbox" id="hardChk"> Hard mode: crowding is hidden; tap a station to ask staff</label>
+    <div class="setting" id="sideSet"><span>Phone held upright: line runs down the</span>
+      <button data-side="left">Left</button><button data-side="right">Right</button></div>
     <p><button class="go" id="go">Start shift</button></p>
   </div>
 </div>

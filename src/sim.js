@@ -881,7 +881,7 @@
       // have no train yet (that train went out the other way). Those
       // missing slots are the timetable's doing, not the player's, so
       // they are taken off the scored gap (unserved = 0 on a normal day).
-      const unserved = prev === null ? 0 : this.unservedSlots(this.lastDepTr[k][dir0], tr) * this.line.H;
+      const unserved = prev === null ? 0 : this.unservedSlots(k, dir0, this.lastDepTr[k][dir0], tr) * this.line.H;
       if (prev !== null && this.logging) this.headways.push({ t: this.t, station: k, dir: dir0, train: tr.id, hw: this.t - prev - unserved });
       this.lastDep[k][dir0] = this.t;
       this.lastDepTr[k][dir0] = tr;
@@ -1093,13 +1093,16 @@
      * only go down during a shift.
      */
     /**
-     * Timetable slots between train a and the next train b at a platform
-     * that no train runs (0 normally). Trains sit one headway apart in
-     * phase, so b is (1 + unserved) headways behind a.
+     * Timetable slots between train a and the next train b at platform
+     * (k, dir) that had no train because that train was still in the yard
+     * (start of service from a middle yard). 0 on a normal day. A train
+     * that is in service but didn't stop (express, or stuck) does NOT
+     * count: that gap is real and the player's to fix.
      */
-    unservedSlots(a, b) {
+    unservedSlots(k, dir, a, b) {
       const { C, H } = this.line;
-      return Math.max(0, Math.round(md(a.ph - b.ph, C) / H) - 1);
+      const between = Math.round(md(a.ph - b.ph, C) / H) - 1;
+      return this.yardSlots(k, dir, a, Math.max(0, between));
     }
 
     /**
@@ -1108,14 +1111,22 @@
      * order) that is in service by the time its slot here comes up.
      */
     unservedOpen(k, dir, a) {
+      return this.yardSlots(k, dir, a, this.trains.length - 1);
+    }
+
+    /** Leading slots after a's (up to max) whose train hadn't left the yard yet. */
+    yardSlots(k, dir, a, max) {
       const { C, H, TD, L } = this.line;
       const p = dir === 0 ? k : L - k;
-      const slotA = this.lastDep[k][dir] + md(TD[p] - this.lastDep[k][dir] - a.ph + C / 2, C) - C / 2;
-      for (let j = 1; j < this.trains.length; j++) {
-        const b = this.trains.find((o) => Math.abs(md(a.ph - o.ph, C) - j * H) < 1);
-        if (b && (b.firstDep === undefined || b.firstDep <= slotA + j * H + 1)) return j - 1;
+      const t0 = this.lastDep[k][dir];
+      const slotA = t0 + md(TD[p] - t0 - a.ph + C / 2, C) - C / 2;
+      let n = 0;
+      for (let j = 1; j <= max; j++) {
+        const o = this.trains.find((x) => Math.abs(md(a.ph - x.ph, C) - j * H) < 1);
+        if (!o || o.firstDep === undefined || o.firstDep <= slotA + j * H + 1) break; // this slot had a train in service
+        n++;
       }
-      return 0;
+      return n;
     }
 
     goalStats() {

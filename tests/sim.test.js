@@ -234,6 +234,24 @@ test('yard: every station works as the yard; middle yards send trains both ways;
   }
 });
 
+test('express does not hide gaps: the scored longest gap matches the departure log', () => {
+  const ex = CONFIG.commands.find((c) => c.type === 'express');
+  for (const level of LEVELS.filter((l) => !l.startEmpty)) {
+    const sim = new Sim(CONFIG, level, {});
+    const done = new Set();
+    runToEnd(sim, (s) => {
+      for (const tr of s.trains) if (tr.incident && !done.has(tr.incident.start) && s.t >= tr.incident.start + 5) { done.add(tr.incident.start); s.applyCommand(ex, [tr.id], 2); }
+    });
+    const logMax = Math.max(...sim.log.filter((e) => e.type === 'depart' && e.headway !== null && e.t >= 0).map((e) => e.headway));
+    assert.ok(Math.abs(sim.metrics().worstHeadway - logMax) <= 1, `level ${level.id}: scored ${sim.metrics().worstHeadway}, log ${logMax}`);
+  }
+});
+
+test('level 1: doing nothing earns exactly 1 star wherever the yard is', () => {
+  const level = LEVELS.find((l) => l.startEmpty);
+  for (let y = 0; y < cfgFor(level).line.stations; y++) assert.equal(Sim.runDoNothing(CONFIG, level, { yard: y }).stars, 1, `yard ${y}`);
+});
+
 test('yard: fixed by level or config, otherwise random (mostly the ends)', () => {
   const base = LEVELS.find((l) => l.startEmpty);
   const N = cfgFor(base).line.stations;

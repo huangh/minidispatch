@@ -18,6 +18,8 @@ Everything runs client side.
   (lead train 1x, next 2x, next 3x... per direction). A running train is held at its next stop.
 - **Express** runs a train through the next 1-4 stations to make up time; riders for those
   stations ride on and are charged extra time. **Release** cancels holds and express orders.
+- **Phone held upright:** the map turns vertical, with the line down the left side (or the right:
+  a setting on the start screen). Rotate any time; the game carries on as it was.
 - **Key** explains every mark on the map; tapping a train explains its current marks.
 - **Space** pauses. **1-4** change speed. **H / C / R** are the commands, **Esc** clears.
 - Tap a **station** to see its recent dwells. In **hard mode** crowding is hidden:
