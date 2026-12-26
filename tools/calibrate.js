@@ -35,6 +35,7 @@ function autoDispatch(sim) {
 
 for (const level of LEVELS) {
   const base = Sim.runDoNothing(CONFIG, level);
+  const baseGoal = base;
   const sim = new Sim(CONFIG, level, {});
   let maxLoad = 0, worstGap = 0;
   while (!sim.done) {
@@ -59,6 +60,7 @@ for (const level of LEVELS) {
     `L${level.id} ${level.name.padEnd(18)} C=${sim.line.C}s H=${Math.round(sim.line.H)}s riders=${m.riders}` +
     ` | baseline cost ${base.cost.toFixed(0)} avgWait ${base.avgWait.toFixed(0)}s` +
     ` | auto cost ${m.cost.toFixed(0)} avgWait ${m.avgWait.toFixed(0)}s gain ${(gain * 100).toFixed(1)}%` +
+    ` | star limits ${sim.tiers.join("/")}s worst gap: none ${Math.round(baseGoal.worstHeadway)}s (${baseGoal.stars}★) auto ${Math.round(m.worstHeadway)}s (${m.stars}★)` +
     ` | maxLoad ${maxLoad} worstGap ${Math.round(worstGap)}s | self-checks: ${ok ? 'OK' : 'FAILED'}`
   );
   if (!ok) process.exitCode = 1;

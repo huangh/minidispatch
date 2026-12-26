@@ -125,6 +125,19 @@
   #tip { position: fixed; z-index: 20; max-width: 320px; background: var(--ink); color: var(--bg); font-size: 13px; line-height: 1.4;
          padding: 8px 10px; border-radius: 8px; pointer-events: none; }
   ul.why { margin: 6px 0 10px; padding-left: 18px; color: var(--mute); font-size: 13px; }
+  #goal { margin: 8px 0 0; font-size: 14px; color: var(--mute); } #goal b { color: var(--ink); }
+  .kstars { font-size: 15px; color: var(--late); letter-spacing: 1px; } .kstars .off { color: var(--rule); }
+  #est { margin: 0 0 12px; } #est h2 { font-size: 16px; margin: 0 0 6px; }
+  #est table, #hist table { border-collapse: collapse; width: 100%; font-size: 14px; font-variant-numeric: tabular-nums; }
+  #est th, #est td, #hist th, #hist td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+  #est th, #hist th { color: var(--mute); font-weight: 500; font-size: 12px; }
+  #est td.bad { color: var(--bad); font-weight: 700; } #est td.good { color: var(--ok); font-weight: 700; }
+  #est .seg { display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 8px; } #est .seg button { min-height: 34px; font-size: 14px; }
+  #est .note { color: var(--mute); font-size: 12px; margin: 6px 0 0; }
+  #histCard { margin-top: 12px; } .histHead { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .histHead button { min-height: 34px; min-width: 40px; padding: 0 10px; }
+  #hist td.busy { font-weight: 700; } #hist tr.now td { background: color-mix(in srgb, var(--you) 8%, transparent); }
+  .scroll { overflow-x: auto; }
   label.chk { display: flex; gap: 8px; align-items: center; margin: 6px 0; cursor: pointer; }
 </style>
 <script>
@@ -143,17 +156,20 @@
       <div class="kpi"><small>Clock</small><b id="kClock">07:30:00</b></div>
       <div class="kpi"><small>Shift left</small><b id="kLeft">45:00</b></div>
       <div class="kpi"><small>Avg wait</small><b id="kWait">0:00</b></div>
-      <div class="kpi"><small>Worst gap</small><b id="kGap">0:00</b></div>
-      <div class="kpi"><small>Waiting now</small><b id="kRiders">0</b></div>
+      <div class="kpi" title="Longest time between two trains leaving the same platform this shift. It sets your stars."><small>Longest gap</small><b id="kGap">0:00</b></div>
+      <div class="kpi" title="Riders on all platforms: the sum of the numbers by the dots on the map"><small>On platforms</small><b id="kRiders">0</b></div>
     </div>
   </header>
 
+  <p id="goal"></p>
   <div id="mapWrap"><canvas id="map" aria-label="Line map with trains, stations and waiting riders"></canvas></div>
   <p id="rotate">Swipe the map sideways, or turn your phone for the whole line.</p>
   <div id="depot" hidden></div>
 
   <!-- Command bar: rebuilt from CONFIG.commands whenever the selection changes -->
   <div id="cmd"></div>
+  <!-- Estimated effect of an order on the gaps (shown while trains are selected) -->
+  <div id="est" class="card" hidden></div>
 
   <div class="bar">
     <button id="pause">Pause <kbd>space</kbd></button>
@@ -168,6 +184,12 @@
   <div class="grid">
     <div class="card"><h2 id="infoTitle">Info</h2><div id="info"><p class="muted">Tap a train or a station to see its recent dwells.</p></div></div>
     <div class="card"><h2>Radio</h2><ul id="radio"></ul></div>
+  </div>
+
+  <div class="card" id="histCard">
+    <div class="histHead"><h2 id="histTitle">Typical riders per train</h2>
+      <span><button id="histPrev" aria-label="Earlier half hour">‹</button> <button id="histNext" aria-label="Later half hour">›</button></span></div>
+    <div class="scroll" id="hist"></div>
   </div>
 
   <footer>

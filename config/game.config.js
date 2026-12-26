@@ -162,7 +162,35 @@
     score: {
       waitWeight: 1.0,
       rideWeight: 0.25,          // holding a full train costs its riders time too
-      stars: [0.02, 0.05, 0.10], // improvement over do-nothing needed for 1, 2, 3 stars
+      // THE GOAL: keep the longest headway (time between two trains leaving
+      // the same platform) short. The worst headway of the shift decides
+      // the stars: it must stay under headwayTiers[0] x the scheduled
+      // headway for 1 star, [1] for 2 stars, [2] for 3 stars (rounded up to
+      // headwayGoalRound seconds). Levels can override the tiers.
+      headwayTiers: [2.2, 1.8, 1.65],
+      headwayGoalRound: 15,
+      stars: [0.02, 0.05, 0.10], // (old rider-minutes stars, kept for reference in the run log)
+    },
+
+    // ------------------------------------------------------------------
+    // Made-up history of typical riders per train, per stop, per half
+    // hour. It is computed from the demand settings above (so it matches
+    // how the line behaves on an ordinary day), with noise so it is a
+    // good but imperfect guide. Shown as a table and used to estimate the
+    // effect of a hold or express before you order it.
+    // ------------------------------------------------------------------
+    history: {
+      bandMinutes: 30, // one row of history per this many minutes
+      days: 20,        // "average of the last N weekdays" (label only)
+      noise: 0.15,     // history is off from today's true averages by up to +/- this fraction
+    },
+
+    // Estimating the effect of an order (the table under the command bar).
+    forecast: {
+      stops: 4,          // how many upcoming stops to show
+      unknownStop: 120,  // a broken-down train with no estimate yet is assumed stuck this long (s)
+      minFactor: 0.3,    // riders waiting scale with the gap since the train in front,
+      maxFactor: 3,      // between these multiples of the usual number
     },
 
     // ------------------------------------------------------------------
@@ -176,8 +204,8 @@
       checkEvery: 5,            // run the sim's validity checks every this many game seconds (0 = off)
       dotsPerRider: 2,          // one queue dot on the map = this many riders
       maxDots: 24,              // dots drawn per platform before the rest is just a number
-      gapWarn: 1.3,             // headway bracket turns amber above this x scheduled headway
-      gapBad: 1.7,              // ...and red above this
+      gapWarn: 1.2,             // headway bracket turns amber above this x scheduled headway
+      // brackets turn red above the level's 3-star headway goal
       gapTight: 0.5,            // amber when trains are closer than this x headway
       lateWarn: 60,             // amber outline when a train is this many seconds off schedule
     },

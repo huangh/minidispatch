@@ -29,6 +29,8 @@
     focus: null,            // { type: 'train'|'station', id } shown in the info panel
     amount: CONFIG.holdAmount.start,
     skip: CONFIG.skipStops.start, // stations an express runs through
+    histBand: null,         // history table: half hour shown (null = follow the clock)
+    estCmdId: null,         // estimate table: which command to preview
     previewCmd: null,       // command whose per-train amounts are previewed on the map
     box: null,              // drag-select rectangle in map units
     radioSeen: 0,           // how many radio messages are already on screen
@@ -50,6 +52,7 @@
     ui.baseline = Sim.runDoNothing(CONFIG, level);
     ui.selected.clear();
     ui.focus = null;
+    ui.histBand = null;
     ui.radioSeen = 0;
     ui.ended = false;
     $('radio').innerHTML = '';
@@ -66,22 +69,26 @@
     ui.ended = true;
     setPaused(true);
     const you = ui.sim.metrics(), base = ui.baseline;
-    const gain = 1 - you.cost / base.cost;
-    const stars = CONFIG.score.stars.filter((th) => gain >= th).length;
-    $('stars').innerHTML = [0, 1, 2].map((i) => (i < stars ? '★' : '<span class="off">★</span>')).join('');
+    // Stars come from the headway goal: the longest gap of the shift.
+    $('stars').innerHTML = starsHtml(you.stars);
     const row = (label, a, b) => '<div>' + label + '</div><div><b>' + a + '</b></div><div>' + b + '</div>';
+    const pct = (x) => Math.round(x * 100) + '%';
     $('cmp').innerHTML =
       '<div class="h"></div><div class="h">You</div><div class="h">Doing nothing</div>' +
+      row('Longest gap between trains', fmt(you.worstHeadway), fmt(base.worstHeadway)) +
+      row('Stars', starsText(you.stars), starsText(base.stars)) +
+      row('Gaps under ' + fmt(you.goal), pct(you.keptShare), pct(base.keptShare)) +
       row('Average wait', fmt(you.avgWait), fmt(base.avgWait)) +
       row('Rider minutes waiting', Math.round(you.waitMin), Math.round(base.waitMin)) +
-      row('Rider minutes on board', Math.round(you.rideMin), Math.round(base.rideMin)) +
-      row('Score (lower is better)', Math.round(you.cost), Math.round(base.cost));
-    const pct = (gain * 100).toFixed(1);
-    const next = CONFIG.score.stars.find((th) => gain < th);
-    $('endNote').textContent = (gain >= 0 ? 'You saved ' + pct + '% of rider time' : 'Riders lost ' + (-gain * 100).toFixed(1) + '% more time') +
-      ' compared with doing nothing.' + (next !== undefined ? ' Next star at ' + Math.round(next * 100) + '%.' : '');
+      row('Rider minutes on board', Math.round(you.rideMin), Math.round(base.rideMin));
+    const t = you.tiers;
+    const next = you.stars < 3 ? 'For ' + starsText(you.stars + 1) + ' keep every gap under ' + fmt(t[you.stars]) + '.' : 'Every gap stayed under the goal.';
+    $('endNote').textContent = 'Your longest gap was ' + fmt(you.worstHeadway) + '. ' + next;
     $('end').classList.add('show');
   }
+
+  const starsText = (n) => (n ? '★'.repeat(n) : 'none');
+  const starsHtml = (n) => [0, 1, 2].map((i) => (i < n ? '★' : '<span class="off">★</span>')).join('');
 
   function showMenu() {
     setPaused(true);
@@ -136,15 +143,85 @@
     $('kLeft').textContent = fmt(sim.cfg.shift.length - sim.t);
     $('kWait').textContent = fmt(m.avgWait);
     // A gap only means something once two trains are out.
-    const pairs = sim.gapPairs(ord);
-    $('kGap').textContent = pairs.length ? fmt(Math.max(...pairs.map((p) => p.gap))) : '–';
-    $('kRiders').textContent = ui.hard ? '?' : m.waitingNow;
+    // Goal: longest gap between trains so far, and the stars it still allows.
+    $('kGap').innerHTML = fmt(m.worstHeadway) + ' <span class="kstars">' + starsHtml(m.stars) + '</span>';
+    $('goal').innerHTML = 'Goal: keep every gap between trains under <b>' + fmt(m.tiers[2]) + '</b> for ★★★ (' + fmt(m.tiers[1]) + ' ★★, ' + fmt(m.tiers[0]) + ' ★). ' +
+      'Stars can only go down, so watch the red brackets.';
+    renderHistory();
+    renderEstimate();
+    $('kRiders').textContent = ui.hard ? '?' : m.onPlatforms; // same riders as the dots on the map
     updateDepot();
     // Self-check status (see Sim.validate). Should always say OK.
     const chk = $('checks');
     chk.textContent = sim.problems.length ? 'Self-check: ' + sim.problems.length + ' problem(s), see console' : 'Self-check: OK';
     chk.classList.toggle('bad', sim.problems.length > 0);
   }
+
+  // -------------------------------------------------------------------
+  // History table: typical riders per train (made up, see sim buildHistory)
+  // -------------------------------------------------------------------
+  let lastHistKey = '';
+  function renderHistory() {
+    const sim = ui.sim, h = sim.history;
+    const now = Math.max(0, Math.min(h.bands.length - 1, Math.floor(sim.t / h.bandSeconds)));
+    const b = ui.histBand === null ? now : Math.max(0, Math.min(h.bands.length - 1, ui.histBand));
+    const key = sim.level.id + ':' + b + ':' + now + ':' + sim.hard;
+    if (key === lastHistKey) return; // only rebuild when something changed
+    lastHistKey = key;
+    const band = h.bands[b];
+    $('histTitle').textContent = 'Typical riders per train, ' + clock(band.start).slice(0, 5) + '–' + clock(band.end).slice(0, 5) + (b === now ? ' (now)' : '');
+    const max = Math.max(1, ...band.rows.flat().map((c) => c.on));
+    const cell = (c, served) => served ? '<td class="' + (c.on >= max * 0.6 ? 'busy' : '') + '">' + c.on + '</td><td>' + c.off + '</td>' : '<td class="muted">–</td><td>' + c.off + '</td>';
+    const N = sim.line.N;
+    $('hist').innerHTML = '<table><tr><th>Station</th><th>East on</th><th>East off</th><th>West on</th><th>West off</th></tr>' +
+      band.rows.map((r, k) => '<tr><td>' + esc(sim.line.names[k]) + '</td>' + cell(r[0], k !== N - 1) + cell(r[1], k !== 0) + '</tr>').join('') +
+      '</table><p class="muted" style="font-size:12px;margin:6px 0 0">Average of the last ' + h.days + ' weekdays for a train on time (made-up history, tunable in config). ' +
+      'A late train finds more riders waiting; an early one, fewer. Bold = busiest.</p>';
+  }
+  $('histPrev').onclick = () => { const n = Math.floor(ui.sim.t / ui.sim.history.bandSeconds); ui.histBand = (ui.histBand === null ? n : ui.histBand) - 1; lastHistKey = ''; renderHistory(); };
+  $('histNext').onclick = () => { const n = Math.floor(ui.sim.t / ui.sim.history.bandSeconds); ui.histBand = (ui.histBand === null ? n : ui.histBand) + 1; lastHistKey = ''; renderHistory(); };
+
+  // -------------------------------------------------------------------
+  // Estimate: what the order you're about to give does to the gaps
+  // -------------------------------------------------------------------
+  let lastEst = 0;
+  function renderEstimate(force) {
+    const el = $('est'), sim = ui.sim;
+    if (!ui.selected.size || ui.ended) { el.hidden = true; el.dataset.html = ''; return; }
+    if (!force && performance.now() - lastEst < 250) return; // 4x a second is plenty
+    lastEst = performance.now();
+    el.hidden = false;
+    const choices = CONFIG.commands.filter((c) => c.type === 'hold' || c.type === 'express');
+    const cmd = (ui.previewCmd && choices.includes(ui.previewCmd) && ui.previewCmd) || choices.find((c) => c.id === ui.estCmdId) || choices[0];
+    const plan = sim.planCommand(cmd, [...ui.selected], paramFor(cmd));
+    const f = sim.forecast(cmd.type, plan);
+    const goal = sim.goal;
+    const g = (v) => (v === null || v === undefined ? '–' : fmt(v));
+    const cell = (now, after, skipped) => {
+      if (skipped) return '<td class="muted">skipped</td>';
+      const cls = after !== null && after > goal ? 'bad' : now !== null && after !== null && now > goal && after <= goal ? 'good' : '';
+      return '<td class="' + cls + '">' + g(now) + ' → ' + g(after) + '</td>';
+    };
+    const label = (p) => (cmd.type === 'express' ? 'skip ' + p.amount : '+' + fmt(p.amount));
+    let html = '<h2>Estimated effect on the gaps</h2><div class="seg">' + choices.map((c) =>
+      '<button data-est="' + c.id + '" class="' + (c === cmd ? 'on' : '') + '">' + c.label + '</button>').join('') + '</div>';
+    if (!f.length) html += '<p class="muted">Needs at least two trains on the line.</p>';
+    for (const t of f.slice(0, 3)) {
+      const p = plan.find((q) => q.train === t.train);
+      html += '<p style="margin:8px 0 4px"><b>Train ' + t.train + '</b> ' + label(p) + ' <span class="muted">· train ahead: ' + t.ahead + ' · behind: ' + t.behind + '</span></p>' +
+        '<div class="scroll"><table><tr><th>Stop</th><th>Usually on/off</th><th>Gap ahead</th><th>Gap behind</th></tr>' +
+        t.rows.map((r) => '<tr><td>' + esc(r.name) + ' ' + (r.dir === 0 ? '→' : '←') + (r.current ? ' <span class="muted">(here)</span>' : '') + '</td><td>' + r.typicalOn + ' / ' + r.typicalOff + '</td>' +
+          cell(r.aheadNow, r.aheadAfter, r.skippedAfter) + cell(r.behindNow, r.behindAfter, false) + '</tr>').join('') + '</table></div>';
+    }
+    if (f.length > 3) html += '<p class="muted">…and ' + (f.length - 3) + ' more trains.</p>';
+    html += '<p class="note">Each gap reads "now → after this order". Gap = time between two trains leaving that stop. Red: over the ' + fmt(goal) + ' goal. Green: brought back under it. ' +
+      'Estimated from history and the platforms you can see; breakdowns and signals can change it.</p>';
+    if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
+  }
+  $('est').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-est]');
+    if (b) { ui.estCmdId = b.dataset.est; renderEstimate(true); }
+  });
 
   /** "Depot" strip: trains not yet out, with their departure times. */
   function updateDepot() {
@@ -299,6 +376,7 @@
     ui.amount = Math.max(h.min, Math.min(h.max, ui.amount + dir * h.step));
     const a = $('amt');
     if (a) a.textContent = fmt(ui.amount);
+    renderEstimate(true);
   }
 
   function changeSkip(dir) {
@@ -306,6 +384,7 @@
     ui.skip = Math.max(k.min, Math.min(k.max, ui.skip + dir));
     const a = $('skip');
     if (a) a.textContent = ui.skip + ' stop' + (ui.skip === 1 ? '' : 's');
+    renderEstimate(true);
   }
 
   /** The number a command uses: seconds for a hold, stations for an express. */

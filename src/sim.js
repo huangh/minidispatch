@@ -233,6 +233,59 @@
     return riders;
   }
 
+  /**
+   * Invent a "historical" table of typical riders per train: for each
+   * half hour (cfg.history.bandMinutes) and each station and direction, how
+   * many usually get on and off a train that runs on schedule.
+   *
+   * The numbers come from the same demand curves the sim uses (expected
+   * value, without surge events), plus some noise so history is a good
+   * but imperfect guide, like real data averaged over cfg.history.days
+   * past days. Everything is tunable in config/game.config.js (history).
+   * A level can also replace any cell with level.history.overrides.
+   */
+  function buildHistory(cfg, line, level) {
+    const hcfg = cfg.history, d = cfg.demand;
+    const rng = makeRng(level.seed * 104729 + 11);
+    const N = line.N, H = line.H, bandSeconds = hcfg.bandMinutes * 60;
+    const wsum = (k) => line.stations.reduce((a, o) => a + (o.k === k ? 0 : o.attract), 0);
+    const rateAt = (st, t) => st.rate * ramp(level.demandRamp, t) * (1 + d.waveAmplitude * Math.sin((2 * Math.PI * t) / d.wavePeriod + st.phase));
+    const bands = [];
+    for (let t0 = 0; t0 < cfg.shift.length; t0 += bandSeconds) {
+      // average each station's arrival rate over the band (sampled each minute)
+      const avg = line.stations.map((st) => {
+        let sum = 0, n = 0;
+        for (let t = t0; t < t0 + bandSeconds; t += 60) { sum += rateAt(st, t); n++; }
+        return sum / n;
+      });
+      const rows = [];
+      for (let k = 0; k < N; k++) {
+        const cell = [];
+        for (let dir = 0; dir < 2; dir++) {
+          const served = !((k === N - 1 && dir === 0) || (k === 0 && dir === 1));
+          // boardings: riders appearing at k heading this way, per headway
+          const towards = line.stations.filter((o) => (dir === 0 ? o.k > k : o.k < k));
+          const pDir = towards.reduce((a, o) => a + o.attract, 0) / wsum(k);
+          let on = served ? avg[k] * pDir * H : 0;
+          // alightings: riders from upstream stations whose destination is k
+          let off = 0;
+          for (const o of line.stations) {
+            if ((dir === 0 && o.k < k) || (dir === 1 && o.k > k)) off += avg[o.k] * (line.stations[k].attract / wsum(o.k)) * H;
+          }
+          const noise = () => 1 + (rng() * 2 - 1) * hcfg.noise;
+          cell.push({ on: Math.round(on * noise()), off: Math.round(off * noise()) });
+        }
+        rows.push(cell);
+      }
+      bands.push({ start: t0, end: Math.min(cfg.shift.length, t0 + bandSeconds), rows });
+    }
+    for (const o of (level.history && level.history.overrides) || []) {
+      const b = bands.find((x) => x.start <= o.at && o.at < x.end) || bands[0];
+      Object.assign(b.rows[o.station][o.dir], o.value);
+    }
+    return { bandSeconds, days: hcfg.days, bands };
+  }
+
   // ===================================================================
   // The simulation
   // ===================================================================
@@ -259,6 +312,17 @@
       this.pendingEvents = this.line.events.slice();
       this.logging = false;   // stays off during warmup
       this.problems = [];     // validity-check failures (should stay empty)
+      // Headway goal: the longest gap between two trains leaving any
+      // platform decides the stars. tiers[i] = the longest gap allowed for
+      // i+1 stars (seconds, from cfg.score.headwayTiers x scheduled headway,
+      // rounded up). The 3-star limit is "the goal".
+      const step = cfg.score.headwayGoalRound;
+      this.tiers = cfg.score.headwayTiers.map((f) => Math.ceil((this.line.H * f) / step) * step);
+      this.goal = this.tiers[this.tiers.length - 1];
+      this.lastDep = this.line.stations.map(() => [null, null]); // last serving departure per platform side
+      this.headways = [];     // scored headways: { t, station, dir, train, hw }
+      // Made-up history of typical boardings and alightings (see buildHistory).
+      this.history = buildHistory(cfg, this.line, level);
       this.nextCheck = 0;     // next game time to run validate()
 
       // Station runtime state: who is waiting, recent dwells, staff reports.
@@ -600,10 +664,19 @@
 
       if (tr.mode === 'layover') {
         tr.doorT += dt;
-        this.moveRiders(tr, dt);
+        const pending = this.moveRiders(tr, dt);
         tr.holdLeft = Math.max(0, tr.depAt - Math.max(t, tr.baseDepAt)); // for display
-        if (!stuck && t >= tr.depAt) {
-          this.alightAll(tr); // a very full train could still be emptying
+        // Leave at the departure time, but never with riders still getting
+        // off or a crowd still getting on (a late train used to pull out
+        // nearly empty and leave everyone behind). Same door rules as at a
+        // station: finish moving riders, close the doors, go.
+        // (doors start closing closeTime before the departure time, so an
+        // on-time train leaves exactly on time)
+        if (stuck || t < tr.depAt - this.cfg.dwell.closeTime) { tr.closeLeft = this.cfg.dwell.closeTime; return; }
+        if (pending && tr.doorT < this.cfg.dwell.max) { tr.closeLeft = this.cfg.dwell.closeTime; return; }
+        tr.closeLeft -= dt;
+        if (tr.closeLeft <= 0) {
+          this.alightAll(tr); // only matters if the dwell cap cut boarding short
           this.depart(tr);
         }
       }
@@ -742,8 +815,12 @@
       tr.dwellHist.unshift(rec); tr.dwellHist.length = Math.min(tr.dwellHist.length, keep);
       const st = this.stations[k];
       st.dwellHist.unshift(rec); st.dwellHist.length = Math.min(st.dwellHist.length, keep);
-      this.emit('depart', { train: tr.id, station: k, dir: this.dirOf(tr.stopP), dwell: Math.round(dwell * 10) / 10,
-        on: tr.stopBoard, off: tr.stopAlight, load: tr.riders.length, held: tr.holdTotal });
+      // Headway at this platform: time since the previous train left it.
+      const prev = this.lastDep[k][dir0];
+      if (prev !== null && this.logging) this.headways.push({ t: this.t, station: k, dir: dir0, train: tr.id, hw: this.t - prev });
+      this.lastDep[k][dir0] = this.t;
+      this.emit('depart', { train: tr.id, station: k, dir: dir0, dwell: Math.round(dwell * 10) / 10,
+        on: tr.stopBoard, off: tr.stopAlight, load: tr.riders.length, held: tr.holdTotal, headway: prev === null ? null : Math.round(this.t - prev) });
       tr.mode = 'run';
       tr.holdLeft = tr.holdTotal = 0;
       tr.flow = 0;
@@ -912,12 +989,230 @@
       }
       return {
         riders: n,
-        waitingNow,
+        waitingNow,                                   // everyone not yet on a train
+        onPlatforms: this.stations.reduce((a, st) => a + st.queue[0].length + st.queue[1].length, 0), // what the map shows
         waitMin: wait / 60,
         rideMin: ride / 60,
         avgWait: n ? wait / n : 0,
         cost: (wait * sc.waitWeight + ride * sc.rideWeight) / 60,
+        ...this.goalStats(),
       };
+    }
+
+    /**
+     * How well the headway goal is kept. Every departure counts as one
+     * headway (time since the previous train left that platform). A
+     * platform that has already waited longer than the goal right now
+     * counts too, so a long gap shows up before the next train finally
+     * arrives. Stars come from the WORST headway so far: under tiers[2]
+     * three stars, under tiers[1] two, under tiers[0] one. So stars can
+     * only go down during a shift.
+     */
+    goalStats() {
+      const goal = this.goal;
+      let total = this.headways.length, kept = this.headways.filter((h) => h.hw <= goal + 1e-6).length;
+      let worst = Math.max(0, ...this.headways.map((h) => h.hw));
+      this.lastDep.forEach((sides, k) => sides.forEach((t0, dir) => {
+        if (t0 === null) return;
+        if ((k === 0 && dir === 1) || (k === this.line.N - 1 && dir === 0)) return; // no service that way
+        const open = this.t - t0;
+        if (open > goal) { total++; worst = Math.max(worst, open); }
+      }));
+      // also the longest gap still open right now, even if under the goal
+      this.lastDep.forEach((sides, k) => sides.forEach((t0, dir) => {
+        if (t0 === null || (k === 0 && dir === 1) || (k === this.line.N - 1 && dir === 0)) return;
+        worst = Math.max(worst, this.t - t0);
+      }));
+      const share = total ? kept / total : 1;
+      const stars = this.tiers.filter((lim) => worst <= lim + 1e-6).length;
+      return { goal, tiers: this.tiers, headwayCount: total, headwayKept: kept, keptShare: share, worstHeadway: worst, stars };
+    }
+
+    // ---------------------------------------------------------------
+    // History and forecasts
+    // ---------------------------------------------------------------
+
+    /** Typical riders per train at station k, direction dir, at time t: { on, off }. */
+    typical(k, dir, t) {
+      const h = this.history;
+      const b = Math.max(0, Math.min(h.bands.length - 1, Math.floor(t / h.bandSeconds)));
+      return h.bands[b].rows[k][dir];
+    }
+
+    /**
+     * Estimate departure times of the next stops for one train, with no
+     * signals and no surprises. Used to preview what a hold or express
+     * would do to the gaps, before you commit to it.
+     *
+     * @param tr       the train
+     * @param adj      { hold: seconds } or { skip: stops } or null (no new order)
+     * @param before   Map loopStopAbs -> departure time of the train in front
+     *                 (the last train to serve that platform before this one),
+     *                 used to guess how many riders will be waiting
+     * @param count    how many stops to project
+     * Returns [{ p (absolute loop stop, may exceed L), k, dir, arr, dep, skipped, on, off }]
+     */
+    project(tr, adj, before, count) {
+      const { L, SEG, R, cum } = this.line, d = this.cfg.dwell, f = this.cfg.forecast, H = this.line.H;
+      const cap = this.cfg.trains.capacity;
+      const out = [];
+      let hold = adj && adj.hold ? adj.hold : 0;
+      let skip = adj && adj.skip !== undefined ? adj.skip : tr.skipLeft;
+      if (tr.mode === 'depot') return out;
+      let p, t;
+      // Seconds still lost to a breakdown: the driver's estimate if known.
+      const stuckLeft = () => {
+        if (this.t >= tr.stuckUntil) return 0;
+        const inc = tr.incident;
+        return inc && inc.revealed ? Math.max(0, inc.start + inc.estimate - this.t) : f.unknownStop;
+      };
+      if (tr.mode === 'run') {
+        p = Math.floor(tr.s + 1e-9);
+        t = this.t + stuckLeft() + (cum[p + 1] - this.distOf(tr.s)) - R(p % L); // pretend departure, so t + R(p) = arrival at p+1
+        hold += tr.pendingHold;
+      } else {
+        // standing at stopP: its departure is the first "stop" we report
+        p = tr.stopP;
+        const dep = this.expectedDeparture(tr) + hold + stuckLeft();
+        hold = 0;
+        const k = this.stationOf(p), dir = this.dirOf(p);
+        out.push({ p, k, dir, arr: tr.arrivedAt, dep, skipped: false, on: null, off: null, now: true });
+        t = dep; // t = departure from the previous stop
+      }
+      // Riders on board now: we know exactly where they get off. Riders
+      // the projection adds later get off at the typical rate.
+      const knownOff = new Map();
+      for (const r of tr.riders) if (!tr.toAlight.includes(r)) knownOff.set(r.d, (knownOff.get(r.d) || 0) + 1);
+      let known = tr.riders.length - tr.toAlight.length, unknown = 0;
+      let load = known;
+      while (out.length < count) {
+        const runFrom = p;
+        p += 1;
+        let arr = t + R(runFrom % L);
+        // Signals: can't arrive until the train in front has left and is
+        // minGapSeconds down the line.
+        if (before && before.has(p)) arr = Math.max(arr, before.get(p) + this.cfg.trains.minGapSeconds);
+        const lp = p % L, k = this.stationOf(lp), dir = this.dirOf(lp);
+        const terminal = lp === 0 || lp === SEG;
+        let dep, on = 0, off = 0, skipped = false;
+        if (!terminal && skip > 0) {
+          skip--; skipped = true; dep = arr;
+        } else if (terminal) {
+          skip = 0;
+          const T = this.scheduledDepartureAt(tr, lp, arr);
+          dep = Math.max(arr + this.cfg.timetable.minLayover, T) + hold;
+          load = 0; known = 0; unknown = 0; knownOff.clear();
+        } else {
+          // How many will get on: riders waiting grow with the time since
+          // the train in front left. If the train in front has already
+          // left and you can see the platform (not hard mode, or a camera),
+          // start from the riders really waiting now; otherwise use history.
+          const ty = this.typical(k, dir, arr);
+          const prevDep = before && before.has(p) ? before.get(p) : arr - H;
+          const st = this.stations[k];
+          let expectOn;
+          if (prevDep <= this.t && (!this.hard || st.camera)) expectOn = st.queue[dir].length + (ty.on / H) * (arr - this.t);
+          else expectOn = ty.on * Math.max(f.minFactor, Math.min(f.maxFactor, (arr - prevDep) / H));
+          // Off: known riders for this station, plus a typical share of
+          // riders who got on during the projection.
+          const offKnown = knownOff.get(k) || 0;
+          knownOff.delete(k);
+          const typicalLoad = Math.max(1, ty.on + ty.off, load);
+          const offUnknown = Math.min(unknown, Math.round(unknown * (ty.off / typicalLoad)));
+          off = offKnown + offUnknown;
+          known -= offKnown; unknown -= offUnknown;
+          on = Math.min(cap - (load - off), Math.round(expectOn));
+          unknown += on;
+          const c = { load: load - off, capacity: cap, waiting: on };
+          const moves = off * d.riderSeconds('alight', c) + on * d.riderSeconds('board', c);
+          dep = arr + Math.min(d.max, Math.max(d.minDwell, moves)) + d.closeTime + hold;
+          load = load - off + on;
+        }
+        hold = 0;
+        out.push({ p, k, dir, arr, dep, skipped, on, off });
+        t = dep;
+      }
+      return out;
+    }
+
+    /** scheduledDeparture() for an arrival at time `at` instead of now. */
+    scheduledDepartureAt(tr, p, at) {
+      const { C, TD } = this.line;
+      let T = at + md(TD[p] - (at + tr.ph), C);
+      if (T - at > C / 2) T -= C;
+      return T;
+    }
+
+    /**
+     * Preview of a planned order: for each train in `plan` ([{ train,
+     * amount }] from planCommand), the gaps ahead and behind at its next
+     * few stops, now and with the order. `type` is 'hold' or 'express'.
+     */
+    forecast(type, plan) {
+      const ord = this.order();
+      if (ord.length < 2) return [];
+      const count = this.cfg.forecast.stops;
+      const adjOf = (tr, on) => {
+        if (!on) return null;
+        const x = plan.find((q) => q.train === tr.id);
+        return x ? (type === 'express' ? { skip: x.amount } : { hold: x.amount }) : null;
+      };
+      // Departure times (by absolute loop stop) of the train in front, as
+      // seen from `tr`: projected where it hasn't got to yet, otherwise
+      // the platform's last departure.
+      const L = this.line.L;
+      const lead = (tr, projLead) => {
+        const m = new Map();
+        const leadTr = this.leader(tr, ord);
+        const base = Math.floor(tr.s + 1e-9);
+        for (let p = base; p <= base + count + 1; p++) {
+          const lp = p % L, k = this.stationOf(lp), dir = this.dirOf(lp);
+          // Has the leader still to leave stop p? Yes if it is standing
+          // there now, or if p lies ahead of it (closer to the leader than
+          // to tr along the loop). Then use its projected departure.
+          const dl = md(p - leadTr.s, L);
+          const stillToLeave = dl < 1e-6 ? leadTr.mode !== 'run' : dl < md(p - tr.s, L) + 1e-6;
+          const fromProj = projLead.find((r) => r.p % L === lp && r.dep >= this.t - 1e-6 && !r.skipped);
+          if (stillToLeave && fromProj) m.set(p, fromProj.dep);
+          else if (this.lastDep[k][dir] !== null) m.set(p, this.lastDep[k][dir]);
+        }
+        return m;
+      };
+      const out = [];
+      for (const { train } of plan) {
+        const X = this.trains[train - 1];
+        if (X.mode === 'depot') continue;
+        const A = this.leader(X, ord), B = ord[(ord.indexOf(X) - 1 + ord.length) % ord.length];
+        const rows = [];
+        const scen = {};
+        for (const on of [false, true]) {
+          const pa = this.project(A, adjOf(A, on), null, count + 3);
+          const px = this.project(X, adjOf(X, on), lead(X, pa), count);
+          // the follower's "train in front" at each stop is X, unless X skips it
+          const bm = new Map();
+          const lastServe = lead(X, pa);
+          for (const r of px) bm.set(r.p, r.skipped ? (lastServe.get(r.p) ?? r.dep) : r.dep);
+          const pb = this.project(B, adjOf(B, on), bm, count + 3);
+          scen[on ? 'after' : 'now'] = { pa, px, pb, lastServe };
+        }
+        for (let i = 0; i < scen.now.px.length; i++) {
+          const n = scen.now.px[i], a = scen.after.px[i];
+          if (!a) break;
+          const gapAhead = (sc, r) => { const v = sc.lastServe.get(r.p); return v === undefined ? null : r.dep - v; };
+          const behindDep = (sc, r) => { const m = sc.pb.find((q) => q.p % L === r.p % L && q.dep > r.dep - 1); return m ? m.dep : null; };
+          const ty = this.typical(n.k, n.dir, n.arr);
+          const bnow = behindDep(scen.now, n), baft = behindDep(scen.after, a);
+          rows.push({
+            k: n.k, dir: n.dir, name: this.line.names[n.k], current: !!n.now,
+            typicalOn: ty.on, typicalOff: ty.off,
+            depNow: n.dep, depAfter: a.dep, skippedNow: n.skipped, skippedAfter: a.skipped,
+            aheadNow: gapAhead(scen.now, n), aheadAfter: a.skipped ? null : gapAhead(scen.after, a),
+            behindNow: bnow === null ? null : bnow - n.dep, behindAfter: baft === null ? null : baft - (a.skipped ? (scen.after.lastServe.get(a.p) ?? a.dep) : a.dep),
+          });
+        }
+        out.push({ train: X.id, ahead: A.id, behind: B.id, rows });
+      }
+      return out;
     }
 
     /**
@@ -995,6 +1290,9 @@
         config: this.cfg,
         line: { names: this.line.names, runs: this.line.runs, busy: [...this.line.busy], cameras: [...this.line.cameras], cycle: this.line.C, headway: this.line.H },
         metrics: this.metrics(),
+        headwayGoal: this.goal,
+        headways: this.headways.map((h) => ({ ...h, hw: Math.round(h.hw * 10) / 10 })),
+        history: this.history,
         dwellFormula: String(this.cfg.dwell.riderSeconds),
         problems: this.problems,
         riderFields: ['id', 'origin', 'dest', 'tArrive', 'tBoard', 'tAlight', 'train', 'carriedPastStation', 'penalty'],

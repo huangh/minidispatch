@@ -49,13 +49,15 @@ async function compare(page, label) {
       queues: sim.stations.map((s) => s.queue.map((q) => q.length)),
       hard: sim.hard,
       worstGapText: document.getElementById('kGap').textContent,
-      worstGapWant: (() => { const g = sim.gapPairs(); return g.length ? fmt(Math.max(...g.map((p) => p.gap))) : '–'; })(),
+      worstGapWant: fmt(sim.metrics().worstHeadway),
+      starsShown: document.querySelectorAll('#kGap .kstars').length ? document.querySelector('#kGap .kstars').innerHTML.split('class="off"').length - 1 : -1,
+      starsWant: 3 - sim.metrics().stars,
       maxGap: Math.max(0, ...sim.gapPairs().map((p) => p.gap)), headway: sim.line.H,
       infoText: document.getElementById('info').textContent, focus: ui.focus,
       clockText: document.getElementById('kClock').textContent,
       clockWant: clock(sim.t),
       waitingText: document.getElementById('kRiders').textContent,
-      waitingWant: sim.metrics().waitingNow,
+      waitingWant: sim.metrics().onPlatforms,
       depotText: document.getElementById('depot').hidden ? '' : document.getElementById('depot').textContent,
       problems: sim.problems.length + sim.validate().length,
       pageWidth: document.documentElement.scrollWidth, viewWidth: innerWidth,
@@ -86,7 +88,8 @@ async function compare(page, label) {
   // header
   check(r.clockText === r.clockWant, `${tag} clock shows ${r.clockText}, want ${r.clockWant}`);
   if (!r.hard) check(r.waitingText === String(r.waitingWant), `${tag} waiting shows ${r.waitingText}, want ${r.waitingWant}`);
-  check(r.worstGapText === r.worstGapWant, `${tag} worst gap shows ${r.worstGapText}, want ${r.worstGapWant}`);
+  check(r.worstGapText.startsWith(r.worstGapWant + ' '), `${tag} longest gap shows ${r.worstGapText}, want ${r.worstGapWant}`);
+  check(r.starsShown === r.starsWant, `${tag} shows ${3 - r.starsShown} stars, sim says ${3 - r.starsWant}`);
   check(r.maxGap < r.headway * 4, `${tag} implausible gap ${Math.round(r.maxGap)} s (headway ${Math.round(r.headway)} s)`);
   if (!r.focus) check(r.infoText.startsWith('Tap a train'), `${tag} info panel shows stale content with nothing selected`);
   check(r.problems === 0, `${tag} sim self-check problems: ${r.problems}`);
@@ -149,6 +152,29 @@ async function run(name, ctxOpts, touch) {
   check(sel.includes(id), `[${name}] tapping train ${id} did not select it (selected: ${sel})`);
   const info = await page.evaluate((id) => ({ text: document.getElementById('info').textContent, load: MD.game.ui.sim.trains[id - 1].riders.length, cap: MD.game.ui.sim.cfg.trains.capacity }), id);
   check(info.text.includes(`On board ${info.load} of ${info.cap}`), `[${name}] info panel "${info.text.slice(0, 80)}" disagrees with load ${info.load}`);
+  // Estimate table appears and agrees with the sim's forecast.
+  await page.evaluate(() => document.getElementById('pause').classList.contains('on') || true);
+  await page.waitForTimeout(400);
+  const est = await page.evaluate((id) => {
+    const el = document.getElementById('est');
+    const sim = MD.game.ui.sim, cmd = MD.CONFIG.commands[0];
+    const f = sim.forecast(cmd.type, sim.planCommand(cmd, [id], MD.game.ui.amount))[0];
+    const fmt = MD.util.fmt, g = (v) => (v === null ? '–' : fmt(v));
+    const row = f && f.rows.find((r) => !r.skippedAfter);
+    return { hidden: el.hidden, text: el.textContent, want: row ? g(row.aheadNow) + ' → ' + g(row.aheadAfter) : null };
+  }, id);
+  check(!est.hidden, `[${name}] estimate table hidden with a train selected`);
+  check(est.want === null || est.text.includes(est.want), `[${name}] estimate table missing "${est.want}"`);
+  // History table shows the sim's numbers for the current half hour.
+  const hist = await page.evaluate(() => {
+    const sim = MD.game.ui.sim, b = sim.history.bands[Math.min(sim.history.bands.length - 1, Math.floor(sim.t / sim.history.bandSeconds))];
+    const cells = [...document.querySelectorAll('#hist tr')][2].querySelectorAll('td');
+    return { shown: [...cells].slice(1).map((c) => c.textContent), want: [b.rows[1][0].on, b.rows[1][0].off, b.rows[1][1].on, b.rows[1][1].off].map(String) };
+  });
+  check(JSON.stringify(hist.shown) === JSON.stringify(hist.want), `[${name}] history row shows ${hist.shown}, sim has ${hist.want}`);
+  const goalText = await page.evaluate(() => document.getElementById('goal').textContent);
+  const tiers = await page.evaluate(() => MD.game.ui.sim.tiers.map(MD.util.fmt));
+  check(tiers.every((t) => goalText.includes(t)), `[${name}] goal line "${goalText}" should list ${tiers}`);
   await page.screenshot({ path: `${OUT}/${name}-2-selected.png`, fullPage: true });
 
   // Tapping another train selects only that one (no piling up).

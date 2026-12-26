@@ -223,7 +223,7 @@
       for (const { tr, lead, gap } of sim.gapPairs()) {
         const a = this.trainXY(sim, tr.s, tr.mode === 'layover'), b = this.trainXY(sim, lead.s, lead.mode === 'layover');
         if (a.dir !== b.dir) continue; // pair spans a terminal: skip
-        const col = gap > Hs * u.gapBad ? c.bad : gap > Hs * u.gapWarn || gap < Hs * u.gapTight ? c.late : c.ok;
+        const col = gap > sim.goal ? c.bad : gap > Hs * u.gapWarn || gap < Hs * u.gapTight ? c.late : c.ok;
         const y = a.dir === 0 ? LY - BY : LY + BY, tick = a.dir === 0 ? 5 : -5;
         g.strokeStyle = col; g.lineWidth = 1.5;
         g.beginPath(); g.moveTo(a.x, y + tick); g.lineTo(a.x, y); g.lineTo(b.x, y); g.lineTo(b.x, y + tick); g.stroke();

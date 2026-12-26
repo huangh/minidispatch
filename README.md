@@ -21,8 +21,12 @@ Everything runs client side.
 - **Space** pauses. **1-4** change speed. **H / C / R** are the commands, **Esc** clears.
 - Tap a **station** to see its recent dwells. In **hard mode** crowding is hidden:
   tapping a station asks staff, who report back after a delay.
-- At the end you get 0-3 stars for how much rider time you saved compared with
-  doing nothing on the same level.
+- **Goal:** keep every gap between trains under the level's limit (shown above the map).
+  Stars come from your longest gap all shift: under the first limit ★★★, then ★★, then ★.
+  They can only go down. The end screen compares you with doing nothing.
+- Select a train and the **Estimated effect** table shows, for its next few stops, the gap
+  ahead and behind now and after the order (hold, cascade or express).
+- **Typical riders per train** lists made-up history: on/off per stop for each half hour.
 
 ## Change things
 
@@ -32,6 +36,9 @@ Everything runs client side.
 | Dwell time formula: seconds per rider getting on/off, from train and platform crowding | `dwell.riderSeconds` in `config/game.config.js` |
 | Levels: events (breakdowns, crowd surges), empty start from the depot, demand ramp, per-level config overrides | `config/levels.config.js` |
 | Player commands (labels, keys, hold vs release, same vs cascade) | `commands` in `config/game.config.js` |
+| Star limits (longest gap as a multiple of the timetable headway) | `score.headwayTiers`, per level in `levels.config.js` |
+| Made-up history (band length, days, noise) and per-level overrides | `history` in `game.config.js`, `history.overrides` in a level |
+| Estimate table (stops shown, assumptions) | `forecast` in `game.config.js` |
 | Colours | CSS variables at the top of `index.html` |
 
 The configs are `.js` rather than `.json` so the game still works when opened

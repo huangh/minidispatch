@@ -323,3 +323,87 @@ test('a train stopped behind the one ahead is flagged as waiting at a signal', (
   });
   assert.ok(seen, 'the breakdown level should make at least one train wait at a signal');
 });
+
+// ---------------------------------------------------------------------
+// Round 3: headway goal, history, estimates, terminal boarding
+// ---------------------------------------------------------------------
+
+test('a train never leaves the end of the line with room while riders are left on the platform', () => {
+  for (const level of LEVELS) {
+    const sim = runToEnd(new Sim(CONFIG, level, {}));
+    const cap = sim.cfg.trains.capacity, N = sim.line.N;
+    const deps = sim.log.filter((e) => e.type === 'depart' && (e.station === 0 || e.station === N - 1));
+    for (const e of deps) {
+      // riders already waiting on that platform when the train left, who did not get on it
+      const left = sim.riders.filter((r) => r.o === e.station && r.dir === e.dir && r.tA < e.t - 1 && (r.tB === null || r.tB > e.t + 0.01)).length;
+      if (left > 0) assert.ok(e.load >= cap || e.dwell >= sim.cfg.dwell.max, `level ${level.id}: train ${e.train} left ${sim.line.names[e.station]} with ${e.load}/${cap} aboard and ${left} riders behind`);
+    }
+  }
+});
+
+test('headway goal: stars follow the longest gap, and the recorded headways are real', () => {
+  const sim = runToEnd(new Sim(CONFIG, LEVELS[0], {}));
+  const m = sim.metrics();
+  assert.equal(m.tiers.length, 3);
+  assert.ok(m.tiers[0] > m.tiers[1] && m.tiers[1] > m.tiers[2], 'more stars need shorter gaps');
+  assert.equal(m.goal, m.tiers[2]);
+  assert.equal(m.stars, m.tiers.filter((x) => m.worstHeadway <= x).length);
+  // each recorded headway equals the time between consecutive departures at that platform
+  const deps = sim.log.filter((e) => e.type === 'depart');
+  for (const h of sim.headways.slice(0, 60)) {
+    const same = deps.filter((e) => e.station === h.station && e.dir === h.dir && e.t <= h.t + 1e-6);
+    const prev = same[same.length - 2];
+    if (prev) assert.ok(Math.abs(h.hw - (h.t - prev.t)) < 0.01, `headway ${h.hw} vs ${h.t - prev.t}`);
+  }
+  assert.ok(m.worstHeadway >= Math.max(...sim.headways.map((h) => h.hw)) - 1e-6);
+});
+
+test('doing nothing on level 1 earns at most one star (the goal needs some dispatching)', () => {
+  assert.ok(Sim.runDoNothing(CONFIG, LEVELS[0]).stars <= 1);
+});
+
+test('history: typical boardings match what actually happens on an ordinary run (within 35%)', () => {
+  const level = LEVELS[0];
+  const sim = runToEnd(new Sim(CONFIG, level, {}));
+  const h = sim.history, N = sim.line.N;
+  let predicted = 0, actual = 0;
+  for (const e of sim.log.filter((x) => x.type === 'depart' && x.station > 0 && x.station < N - 1 && x.headway)) {
+    const ty = sim.typical(e.station, e.dir, e.t);
+    predicted += ty.on * (e.headway / sim.line.H); // history is per on-time train; scale by the real gap
+    actual += e.on;
+  }
+  assert.ok(Math.abs(actual - predicted) / actual < 0.35, `history predicts ${Math.round(predicted)} boardings, actual ${actual}`);
+  // table shape: one band per half hour, a row per station, two directions
+  assert.equal(h.bands.length, Math.ceil(sim.cfg.shift.length / (sim.cfg.history.bandMinutes * 60)));
+  for (const b of h.bands) { assert.equal(b.rows.length, N); assert.equal(b.rows[0][1].on, 0); assert.equal(b.rows[N - 1][0].on, 0); }
+});
+
+test('estimate: a hold widens the gap ahead and narrows the gap behind by about the hold', () => {
+  const sim = new Sim(CONFIG, LEVELS[1], {});
+  sim.advance(600);
+  const SEG = sim.line.SEG;
+  const tr = sim.active().find((t) => t.mode === 'run' && sim.t >= t.stuckUntil && (t.s % SEG) < SEG - 2);
+  const [f] = sim.forecast('hold', [{ train: tr.id, amount: 60 }]);
+  const r = f.rows.find((x) => x.aheadNow !== null && x.behindNow !== null);
+  assert.ok(r, 'a row with both gaps');
+  assert.ok(Math.abs(r.aheadAfter - r.aheadNow - 60) <= 15, `ahead ${r.aheadNow} -> ${r.aheadAfter}`);
+  assert.ok(r.behindAfter < r.behindNow, `behind ${r.behindNow} -> ${r.behindAfter}`);
+  const [e] = sim.forecast('express', [{ train: tr.id, amount: 1 }]);
+  assert.ok(e.rows.some((x) => x.skippedAfter), 'express rows mark the skipped stop');
+});
+
+test('estimate: departure times are close to what really happens (median within 30 s)', () => {
+  const errs = [];
+  for (const level of LEVELS) for (const T of [600, 1200, 1800]) {
+    const sim = new Sim(CONFIG, level, {});
+    sim.advance(T);
+    const snaps = sim.active().map((X) => [X.id, (sim.forecast('hold', [{ train: X.id, amount: 0 }])[0] || { rows: [] }).rows]);
+    sim.advance(900);
+    for (const [id, rows] of snaps) {
+      const act = sim.log.filter((e) => e.type === 'depart' && e.train === id && e.t > T - 0.01);
+      rows.slice(0, 3).forEach((r, i) => { if (act[i]) errs.push(Math.abs(act[i].t - r.depNow)); });
+    }
+  }
+  errs.sort((a, b) => a - b);
+  assert.ok(errs[errs.length >> 1] < 30, `median error ${errs[errs.length >> 1]}`);
+});

@@ -24,7 +24,8 @@
  *   demandRamp  [[t, multiplier], ...] scales rider demand over the shift,
  *               linear between points (e.g. a quiet start that builds up).
  *   config      partial copy of game.config.js; anything here overrides the
- *               main config for this level only (deep merge).
+ *               main config for this level only (deep merge). The busier
+ *               levels use it to set their own star limits (score.headwayTiers).
  *
  * Add a level by copying one of these blocks.
  */
@@ -50,6 +51,7 @@
       id: 2,
       name: 'Morning wobble',
       seed: 11,
+      config: { score: { headwayTiers: [4.0, 3.5, 3.1] } }, // a 5-minute stop: big gaps can't all be avoided
       blurb: 'A train stops mid-line. Keep the gaps even.',
       events: [
         { type: 'breakdown', at: 8 * 60, train: 2, duration: 5 * 60, revealAfter: 75,
@@ -60,6 +62,7 @@
       id: 3,
       name: 'Crowd and a stall',
       seed: 27,
+      config: { score: { headwayTiers: [3.5, 3.0, 2.6] } },
       blurb: 'A crowd builds somewhere, then a train stalls.',
       events: [
         { type: 'surge', at: 6 * 60, station: 'busy', extraRate: 0.25, duration: 8 * 60 },
@@ -71,6 +74,7 @@
       id: 4,
       name: 'Long day',
       seed: 53,
+      config: { score: { headwayTiers: [3.6, 3.1, 2.8] } },
       blurb: 'Two incidents, uneven spacing.',
       events: [
         { type: 'breakdown', at: 5 * 60, train: 4, duration: 4 * 60, revealAfter: 60,
